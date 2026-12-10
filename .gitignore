@@ -26,3 +26,5 @@ plot/.venv/
 
 results/
 docs/doxygen_out/
+docs/_build/
+docs/api/cpp/

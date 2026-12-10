@@ -1,31 +1,30 @@
 import os
 import sys
-sys.path.insert(0, os.path.abspath('..'))  # чтобы autodoc видел tools/
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+
+project = "Memcopy Bench"
+master_doc = "index"
+html_theme = "alabaster"
+exclude_patterns = ["_build", "doxygen_out"]
 
 extensions = [
-    'sphinx.ext.autodoc',
-    'sphinx.ext.napoleon',   # поддержка Google/NumPy стиля docstrings
-    'breathe',
-    'exhale',                # опционально, для авто-иерархии C++
+    "sphinx.ext.autodoc",
+    "sphinx.ext.napoleon",
+    "breathe",
+    "exhale",
 ]
 
-# Настройки Breathe
-breathe_projects = {
-    "Memcopy Bench": os.path.abspath("doxygen_out/xml")
-}
+breathe_projects = {"Memcopy Bench": os.path.join(HERE, "doxygen_out", "xml")}
 breathe_default_project = "Memcopy Bench"
 
-# Настройки Exhale (если используете)
 exhale_args = {
-    "containmentFolder":     "./api/cpp",
-    "rootFileName":          "library_root.rst",
-    "doxygenStripFromPath":  "..",
-    "createTreeView":        True,
-}
-
-# Настройки autodoc
-autodoc_default_options = {
-    'members': True,
-    'undoc-members': True,
-    'show-inheritance': True,
+    "containmentFolder": os.path.join(HERE, "api", "cpp"),
+    "rootFileName": "library_root.rst",
+    "doxygenStripFromPath": ROOT,
+    "createTreeView": True,
 }

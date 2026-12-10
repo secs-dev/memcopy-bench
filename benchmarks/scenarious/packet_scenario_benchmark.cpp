@@ -39,10 +39,10 @@ namespace {
      * @c AbstractPacket::stripHeader и копирует тело в отдельный буфер
      * через @c Scenario::copy. Все параметры заданы на этапе компиляции,
      * поэтому копирование инлайнится до конкретного метода.
-     *
+     * @details
      * Для измерения копирования используется один и тот же заранее
      * подготовленный пакет, поэтому получаемые значения в большой степени
-     * опираются на **горячий кэш**.
+     * опираются на горячий кэш.
      *
      * @tparam Scenario   Сценарий из @c memcopy_bench::scenarios со
      *                    статическим методом @c copy.
@@ -140,10 +140,6 @@ namespace {
             16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432>(name);
     }
 
-    /// @name Базовые сценарии
-    /// Обёртки существующих методов копирования из @c lib/memory/copy/copy.h.
-    ///@{
-
     /// @brief Побайтовое копирование в цикле. Минимальный baseline, без
     ///        векторизации и предвыборки.
     using Naive = sc::SimpleScenario<memory_bench::copy_naive>;
@@ -152,21 +148,14 @@ namespace {
     ///        с предлагаемыми реализациями.
     using Baseline = sc::SimpleScenario<memory_bench::copy_memcpy>;
 
-    /// @brief Копирование малых диапазонов (≤16 байт) перекрывающимися
+    /// @brief Копирование малых диапазонов (@c <= 16 байт) перекрывающимися
     ///        записями.
     using Small = sc::SimpleScenario<memory_bench::copy_small_overlapping>;
 
     /// @brief Копирование 64-битными словами с побайтовым хвостом.
     using Words64 = sc::SimpleScenario<memory_bench::copy_words64>;
-    ///@}
 
 #if defined(__x86_64__) || defined(_M_X64)
-    /// @name x86-специфичные сценарии
-    /// Доступны только на x86_64. Реально регистрируются только при поддержке
-    /// соответствующего CPU: SSE2-сценарии — при @c __builtin_cpu_supports("sse2"),
-    /// AVX2-сценарии — при @c __builtin_cpu_supports("avx2"). Проверка в
-    /// @c RegisteredScenarios.
-    ///@{
 
     /// @brief SSE2 128-битное копирование, 4-кратное развёртывание.
     using SSE2 = sc::SimpleScenario<memory_bench::copy_sse2>;
@@ -203,7 +192,7 @@ namespace {
     using ComposedSSE =
     sc::ShortFallback<Baseline, 64,
         sc::AlignTarget<Baseline, SSE2, Baseline, 16> >;
-    ///@}
+
 #endif
 } // namespace
 

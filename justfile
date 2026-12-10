@@ -80,3 +80,12 @@ clean:
 # Wipe the entire local Bazel cache and reset external downloads
 clean-all:
     bazel clean --expunge
+
+docs-doxygen:
+    doxygen docs/Doxyfile
+
+docs: docs-doxygen
+    .venv/bin/sphinx-build -b html docs docs/_build
+
+docs-clean:
+    rm -rf docs/_build docs/api/cpp
