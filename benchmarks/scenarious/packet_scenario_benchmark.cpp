@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <string_view>
 #include <system_error>
+#include <cinttypes>
 
 #include <benchmark/benchmark.h>
 
@@ -22,6 +23,7 @@ namespace buf = buffers::abstract_buffer;
 
 constexpr unsigned int benchDefaultSeed = 0;
 
+// Get benchmark data seed from env variable (if specified)
 unsigned int GetBenchmarkSeed() {
   const char* raw = std::getenv("MEMCOPY_BENCH_SEED");
   if (raw == nullptr) return benchDefaultSeed;
@@ -39,38 +41,47 @@ unsigned int GetBenchmarkSeed() {
   return seed;
 }
 
-void MakeRandomInput(std::vector<std::byte>& input, unsigned int seed) {
+void MakeRandomInput(std::byte* input, std::size_t size, unsigned int seed) {
   std::srand(seed);
-  for (std::byte& value : input) {
-    value = static_cast<std::byte>(std::rand());
+  for (std::size_t i = 0; i < size; i++) {
+    input[i] = static_cast<std::byte>(std::rand());
   }
 }
 
-// Compile-time composition of Scenario, header size, and payload size.
+// Compile-time composition of Scenario, header size, payload size and data align.
 // Scenario::copy is inlined down to the concrete memory method because all
 // three are compile-time parameters.
-template <class Scenario, std::size_t HeaderLen, std::size_t PayloadLen>
+template <class Scenario, std::size_t HeaderLen, std::size_t PayloadLen, std::int32_t align>
 void BM_PacketScenario(benchmark::State &state) {
+  static_assert((align >= 0) && ((align & (align - 1)) == 0), "requested alignment is not a positive power of 2");
+  constexpr std::int32_t copyDataAlign = (align == 0) ? alignof(std::byte) : align;
+  constexpr std::size_t packetSize = HeaderLen + PayloadLen;
+
+  // We have to offset buffer start address due to the header len
+  // (align is applied for payload only)
+  constexpr std::size_t packetOffset = (copyDataAlign - HeaderLen % copyDataAlign) % copyDataAlign;
+
   using Packet = buf::AbstractPacket<HeaderLen, PayloadLen>;
   typename Packet::AbstractHeader header;
 
-  std::vector<std::byte> source(HeaderLen + PayloadLen); 
-  std::vector<std::byte> destination(PayloadLen);
+  alignas(copyDataAlign) std::byte sourceStorage[packetSize + packetOffset];
+  auto* source = sourceStorage + packetOffset;
+  alignas(copyDataAlign) std::byte destination[PayloadLen];
 
-  MakeRandomInput(source, GetBenchmarkSeed());
+  MakeRandomInput(source, packetSize, GetBenchmarkSeed());
 
   for (auto _ : state) {
     const auto *payload =
-        Packet::stripHeader(source.data(), source.size(), header);
+        Packet::stripHeader(source, packetSize, header);
 
     if (payload == nullptr) {
       state.SkipWithError("Failed to strip the packet header");
       return;
     }
 
-    Scenario::copy(destination.data(), payload, PayloadLen);
+    Scenario::copy(destination, payload, PayloadLen);
     benchmark::DoNotOptimize(header);
-    benchmark::DoNotOptimize(destination.data());
+    benchmark::DoNotOptimize(destination);
     benchmark::ClobberMemory();
   }
 
@@ -79,23 +90,29 @@ void BM_PacketScenario(benchmark::State &state) {
 }
 
 // Registers one benchmark per payload size. Name layout
-// BM_PacketScenario/<name>/h<H>/p<P> is a stable contract for
+// BM_PacketScenario/<name>/h<H>/a<A>/p<P> is a stable contract for
 // --benchmark_filter and for the Python orchestration layer.
-template <class Scenario, std::size_t HeaderLen, std::size_t... PayloadLens>
+template <class Scenario, std::size_t HeaderLen, std::int32_t align, std::size_t... PayloadLens>
 void RegisterScenario(const char *name) {
   const std::string prefix = std::string("BM_PacketScenario/") + name + "/h" +
-                             std::to_string(HeaderLen) + "/p";
+                             std::to_string(HeaderLen) + "/a" + std::to_string(align) +"/p";
   (benchmark::RegisterBenchmark(
        (prefix + std::to_string(PayloadLens)).c_str(),
-       BM_PacketScenario<Scenario, HeaderLen, PayloadLens>),
+       BM_PacketScenario<Scenario, HeaderLen, PayloadLens, align>),
    ...);
 }
 
 // Two header sizes cover common telecom cases (GTP-U basic, plus room for an
 // extension header). Payload sizes span cache levels and jumbo frames.
-template <class Scenario> void RegisterScenarioBothH(const char *name) {
-  RegisterScenario<Scenario, 8, 64, 128, 512, 1500, 4096, 9000>(name);
-  RegisterScenario<Scenario, 16, 64, 128, 512, 1500, 4096, 9000>(name);
+template <class Scenario> void RegisterScenario(const char *name) {
+  RegisterScenario<Scenario, 8, 0, 64, 128, 512, 1500, 4096, 9000>(name);
+  RegisterScenario<Scenario, 16, 0, 64, 128, 512, 1500, 4096, 9000>(name);
+
+  RegisterScenario<Scenario, 8, 16, 64, 128, 512, 1500, 4096, 9000>(name);
+  RegisterScenario<Scenario, 16, 16, 64, 128, 512, 1500, 4096, 9000>(name);
+
+  RegisterScenario<Scenario, 8, 32, 64, 128, 512, 1500, 4096, 9000>(name);
+  RegisterScenario<Scenario, 16, 32, 64, 128, 512, 1500, 4096, 9000>(name);
 }
 
 // Scenario whitelist. Extend as new combinations are studied. Each entry adds
@@ -121,25 +138,25 @@ using ComposedSSE = sc::ShortFallback<Baseline, 64, sc::AlignTarget<Baseline, SS
 } // namespace
 
 static const bool RegisteredScenarios = [] {
-  RegisterScenarioBothH<Naive>("Naive");
-  RegisterScenarioBothH<Baseline>("Memcpy");
-  RegisterScenarioBothH<Small>("Small");
-  RegisterScenarioBothH<Words64>("Words64");
+  RegisterScenario<Naive>("Naive");
+  RegisterScenario<Baseline>("Memcpy");
+  RegisterScenario<Small>("Small");
+  RegisterScenario<Words64>("Words64");
 
 #if ((defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)))
   // Safety guard only. The full CPU feature registry (with "skipped" records in
   // the report) is a separate follow-up. Without this check, running on a host
   // that lacks AVX2 would SIGILL inside AVX2PrefetchAbove.
   if (__builtin_cpu_supports("avx2")) {
-    RegisterScenarioBothH<ComposedPrefetch>("ComposedPrefetch");
-    RegisterScenarioBothH<ComposedStream>("ComposedStream");
-    RegisterScenarioBothH<MemcpyEdgesAVXBody>("MemcpyEdgesAVXBody");
-    RegisterScenarioBothH<AVXEdgesMemcpyBody>("AVXEdgesMemcpyBody");
+    RegisterScenario<ComposedPrefetch>("ComposedPrefetch");
+    RegisterScenario<ComposedStream>("ComposedStream");
+    RegisterScenario<MemcpyEdgesAVXBody>("MemcpyEdgesAVXBody");
+    RegisterScenario<AVXEdgesMemcpyBody>("AVXEdgesMemcpyBody");
 }
   if (__builtin_cpu_supports("sse2")) {
-    RegisterScenarioBothH<SSEEdgesMemcpyBody>("SSEEdgesMemcpyBody");
-    RegisterScenarioBothH<ComposedSSE>("ComposedSSE");
-    RegisterScenarioBothH<MemcpyEdgesSSEBody>("MemcpyEdgesSSEBody");
+    RegisterScenario<SSEEdgesMemcpyBody>("SSEEdgesMemcpyBody");
+    RegisterScenario<ComposedSSE>("ComposedSSE");
+    RegisterScenario<MemcpyEdgesSSEBody>("MemcpyEdgesSSEBody");
 }
 #endif
 
