@@ -3,24 +3,47 @@
 #include "lib/scenarious/scenarios.h"
 
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include <charconv>
+#include <cstdio>
+#include <string_view>
+#include <system_error>
 
 #include <benchmark/benchmark.h>
 
 namespace {
 
 namespace sc = memcopy_bench::scenarios;
+namespace buf = buffers::abstract_buffer;
 
-std::vector<std::byte> MakeInput(std::size_t size) {
-  std::vector<std::byte> input(size);
-  std::uint32_t state = 0xC0FFEEu;
-  for (std::byte &value : input) {
-    state = state * 1664525u + 1013904223u;
-    value = static_cast<std::byte>(state >> 24);
+constexpr unsigned int benchDefaultSeed = 0;
+
+unsigned int GetBenchmarkSeed() {
+  const char* raw = std::getenv("MEMCOPY_BENCH_SEED");
+  if (raw == nullptr) return benchDefaultSeed;
+
+  unsigned seed = 0;
+  const std::string_view text(raw);
+  const char* last = text.data() + text.size();
+  const auto [end, error] = std::from_chars(text.data(), last, seed);
+
+  if (error != std::errc{} || end != last) {
+      std::fputs("Error: MEMCOPY_BENCH_SEED must be an unsigned integer!!!\n", stderr);
+      std::exit(EXIT_FAILURE);
   }
-  return input;
+
+  return seed;
+}
+
+void MakeRandomInput(std::vector<std::byte>& input, unsigned int seed) {
+  std::srand(seed);
+  for (std::byte& value : input) {
+    value = static_cast<std::byte>(std::rand());
+  }
 }
 
 // Compile-time composition of Scenario, header size, and payload size.
@@ -28,11 +51,13 @@ std::vector<std::byte> MakeInput(std::size_t size) {
 // three are compile-time parameters.
 template <class Scenario, std::size_t HeaderLen, std::size_t PayloadLen>
 void BM_PacketScenario(benchmark::State &state) {
-  using Packet =
-      buffers::abstract_buffer::AbstractPacket<HeaderLen, PayloadLen>;
+  using Packet = buf::AbstractPacket<HeaderLen, PayloadLen>;
   typename Packet::AbstractHeader header;
-  const std::vector<std::byte> source = MakeInput(HeaderLen + PayloadLen);
+
+  std::vector<std::byte> source(HeaderLen + PayloadLen); 
   std::vector<std::byte> destination(PayloadLen);
+
+  MakeRandomInput(source, GetBenchmarkSeed());
 
   for (auto _ : state) {
     const auto *payload =
