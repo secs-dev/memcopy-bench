@@ -9,3 +9,12 @@ cc_binary(
         "@google_benchmark//:benchmark_main",
     ],
 )
+
+# Explicit opt-in: Linux DSA hardware and a userspace work queue are required
+# to run this benchmark. Keep it out of //... builds on other platforms.
+cc_binary(
+    name = "dsa_benchmark",
+    srcs = ["dsa_benchmark.cpp"],
+    tags = ["manual"],
+    deps = ["@google_benchmark//:benchmark_main"],
+)

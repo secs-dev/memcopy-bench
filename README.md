@@ -82,6 +82,31 @@ Store the matching experiment metadata (scenario, algorithm, input size,
 compiler configuration, CPU information, and source revision) alongside raw
 output in `results/`. Use `reports/` for the derived analysis.
 
+### Optional Intel DSA benchmark
+
+On x86-64 Linux, `dsa_benchmark` submits real memory moves to an Intel Data
+Streaming Accelerator (DSA) userspace work queue. It uses the Linux `idxd`
+userspace ABI and the compiler's `ENQCMD` intrinsic; no additional userspace
+library is needed. The target is excluded from `//...` builds and must be
+built or run explicitly:
+
+```bash
+bazel build //benchmarks/memory:dsa_benchmark
+bazel run //benchmarks/memory:dsa_benchmark
+
+# Select a particular existing user work queue if needed.
+MEMCOPY_DSA_WQ=/dev/dsa/wq0.0 bazel run \
+  //benchmarks/memory:dsa_benchmark -- --benchmark_filter='BM_DsaCopy/4096'
+```
+
+The benchmark picks the first `/dev/dsa/wq*` by default. The work queue must
+already be enabled and accessible to the current user. If no such device is
+available, Google Benchmark reports a skip. The benchmark does not configure
+hardware or change permissions. It measures one submitted and completed copy
+per iteration, including submission and completion wait, over the same size
+range as the CPU copy benchmarks. A completion timeout terminates the process
+because the device may still be writing to the benchmark's buffers.
+
 ## Development workflow
 
 1. Add an algorithm or explicit frame-processing scenario under `lib/`.
