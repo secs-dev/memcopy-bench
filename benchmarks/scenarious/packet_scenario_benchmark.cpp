@@ -2,9 +2,11 @@
 #include "lib/memory/copy/copy.h"
 #include "lib/scenarious/scenarios.h"
 
+#include <cassert>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -48,28 +50,39 @@ void MakeRandomInput(std::byte* input, std::size_t size, unsigned int seed) {
   }
 }
 
-// Compile-time composition of Scenario, header size, payload size and data align.
-// Scenario::copy is inlined down to the concrete memory method because all
-// three are compile-time parameters.
-template <class Scenario, std::size_t HeaderLen, std::size_t PayloadLen, std::int32_t align>
+template <std::size_t SourceLen, std::size_t PadX, std::size_t DestLen,
+          std::size_t Alignment>
+struct BenchmarkArrays {
+  alignas(Alignment) std::byte source[SourceLen + PadX];
+  alignas(Alignment) std::byte dest[DestLen];
+};
+
+template <class Scenario, std::size_t HeaderLen, std::size_t PayloadLen,
+          std::int32_t align, std::size_t Padding>
 void BM_PacketScenario(benchmark::State &state) {
-  static_assert((align >= 0) && ((align & (align - 1)) == 0), "requested alignment is not a positive power of 2");
-  constexpr std::int32_t copyDataAlign = (align == 0) ? alignof(std::byte) : align;
+  static_assert((align >= 0) && ((align & (align - 1)) == 0),
+                "requested alignment is not a positive power of 2");
+  constexpr std::size_t copyDataAlign = align == 0 ? alignof(std::byte) : align;
   constexpr std::size_t packetSize = HeaderLen + PayloadLen;
 
-  // We have to offset buffer start address due to the header len
-  // (align is applied for payload only)
+  // Shift the start of the packet so the payload begins at an aligned address
   constexpr std::size_t packetOffset = (copyDataAlign - HeaderLen % copyDataAlign) % copyDataAlign;
+  constexpr std::size_t sourceLen = packetSize + packetOffset;
 
-  using Packet = buf::AbstractPacket<HeaderLen, PayloadLen>;
-  typename Packet::AbstractHeader header;
+  BenchmarkArrays<sourceLen, Padding, PayloadLen, copyDataAlign> benchArrs;
+  auto *source = benchArrs.source + packetOffset;
+  auto *destination = benchArrs.dest;
 
-  alignas(copyDataAlign) std::byte sourceStorage[packetSize + packetOffset];
-  auto* source = sourceStorage + packetOffset;
-  alignas(copyDataAlign) std::byte destination[PayloadLen];
+  assert(reinterpret_cast<std::uintptr_t>(destination) % copyDataAlign == 0);
+  assert(reinterpret_cast<std::uintptr_t>(source + HeaderLen) % copyDataAlign == 0);
 
   MakeRandomInput(source, packetSize, GetBenchmarkSeed());
 
+  // Header
+  using Packet = buf::AbstractPacket<HeaderLen, PayloadLen>;
+  typename Packet::AbstractHeader header;
+
+  // Bench
   for (auto _ : state) {
     const auto *payload =
         Packet::stripHeader(source, packetSize, header);
@@ -89,34 +102,39 @@ void BM_PacketScenario(benchmark::State &state) {
                           static_cast<std::int64_t>(HeaderLen + PayloadLen));
 }
 
-// Registers one benchmark per payload size. Name layout
-// BM_PacketScenario/<name>/h<H>/a<A>/p<P> is a stable contract for
-// --benchmark_filter and for the Python orchestration layer.
-template <class Scenario, std::size_t HeaderLen, std::int32_t align, std::size_t... PayloadLens>
+// Names follow BM_PacketScenario/<name>/h<H>/a<A>/p<P>/pad<X>.
+template <class Scenario, std::size_t HeaderLen, std::int32_t align,
+          std::size_t PadX, std::size_t... PayloadLens>
 void RegisterScenario(const char *name) {
   const std::string prefix = std::string("BM_PacketScenario/") + name + "/h" +
-                             std::to_string(HeaderLen) + "/a" + std::to_string(align) +"/p";
+                             std::to_string(HeaderLen) + "/a" +
+                             std::to_string(align) + "/p";
+  const std::string suffix = "/pad" + std::to_string(PadX);
   (benchmark::RegisterBenchmark(
-       (prefix + std::to_string(PayloadLens)).c_str(),
-       BM_PacketScenario<Scenario, HeaderLen, PayloadLens, align>),
+       (prefix + std::to_string(PayloadLens) + suffix).c_str(),
+       BM_PacketScenario<Scenario, HeaderLen, PayloadLens, align, PadX>),
    ...);
 }
 
+
 // Two header sizes cover common telecom cases (GTP-U basic, plus room for an
 // extension header). Payload sizes span cache levels and jumbo frames.
-template <class Scenario> void RegisterScenario(const char *name) {
-  RegisterScenario<Scenario, 8, 0, 64, 128, 512, 1500, 4096, 9000>(name);
-  RegisterScenario<Scenario, 16, 0, 64, 128, 512, 1500, 4096, 9000>(name);
-
-  RegisterScenario<Scenario, 8, 16, 64, 128, 512, 1500, 4096, 9000>(name);
-  RegisterScenario<Scenario, 16, 16, 64, 128, 512, 1500, 4096, 9000>(name);
-
-  RegisterScenario<Scenario, 8, 32, 64, 128, 512, 1500, 4096, 9000>(name);
-  RegisterScenario<Scenario, 16, 32, 64, 128, 512, 1500, 4096, 9000>(name);
+template <class Scenario>
+void RegisterScenario(const char *name) {
+  // Shift by a 64-byte cache line, a 4 KiB page, or both.
+  for (const auto registerCases : {
+    &RegisterScenario<Scenario, 8, 0,    0, 64, 128, 512, 1500, 4096, 9000>,
+    &RegisterScenario<Scenario, 8, 0,   64, 64, 128, 512, 1500, 4096, 9000>,
+    &RegisterScenario<Scenario, 8, 0, 4096, 64, 128, 512, 1500, 4096, 9000>,
+    &RegisterScenario<Scenario, 8, 0, 4160, 64, 128, 512, 1500, 4096, 9000>,
+}) {
+  registerCases(name);
+}
 }
 
 // Scenario whitelist. Extend as new combinations are studied. Each entry adds
-// |H| * |P| benchmarks.
+// one benchmark per combination of header size, alignment, payload size,
+// and padding.
 using Naive = sc::SimpleScenario<memory_bench::copy_naive>;
 using Baseline = sc::SimpleScenario<memory_bench::copy_memcpy>;
 using Small = sc::SimpleScenario<memory_bench::copy_small_overlapping>;
