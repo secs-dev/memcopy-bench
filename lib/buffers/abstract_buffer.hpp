@@ -39,9 +39,5 @@ class AbstractPacket {
   }
 };
 
-class AbstractPacketGenerator {
-public:
-    template <std::size_t HeaderLen, std::size_t PayloadLen> const std::byte* GenerateRandomPacket();
-};
 
 } // namespace buffers::abstract_buffer
