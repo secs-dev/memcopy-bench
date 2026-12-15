@@ -247,6 +247,16 @@ class OutputTests(unittest.TestCase):
         text = bs.format_summary(stats)
         self.assertIn("BM_PacketScenario/Memcpy/h8/p64", text)
 
+    def test_parse_parameterized_name(self):
+        self.assertEqual(
+            bs.parse_benchmark_name("BM_PacketScenario/Memcpy/h8/a16/p64/pad64"),
+            ("Memcpy", 8, 64),
+        )
+        self.assertEqual(
+            bs.parse_benchmark_name("BM_PacketScenario/Memcpy/h8/p64"),
+            ("Memcpy", 8, 64),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

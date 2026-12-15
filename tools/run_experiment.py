@@ -144,11 +144,12 @@ def list_registered_benchmarks(binary):
         [binary, "--benchmark_list_tests"],
         check=True, capture_output=True, text=True,
     ).stdout
-    return {
-        parsed
-        for line in out.splitlines()
-        if (parsed := parse_benchmark_name(line.strip()))
-    }
+    available = {}
+    for line in out.splitlines():
+        name = line.strip()
+        if (parsed := parse_benchmark_name(name)):
+            available.setdefault(parsed, []).append(name)
+    return available
 
 
 def check_requested_coverage(available, cfg):
@@ -161,12 +162,35 @@ def check_requested_coverage(available, cfg):
     return missing
 
 
+def _matches_align_pad(name, aligns, paddings):
+    m = bench_stats.NAME_RE.match(name)
+    if not m:
+        return False
+    align = int(m.group(3)) if m.group(3) is not None else None
+    padding = int(m.group(5)) if m.group(5) is not None else None
+    if aligns is not None and align not in aligns:
+        return False
+    if paddings is not None and padding not in paddings:
+        return False
+    return True
+
+
 def enumerate_benchmarks(cfg, available):
+    aligns = set(cfg["aligns"]) if "aligns" in cfg else None
+    paddings = set(cfg["paddings"]) if "paddings" in cfg else None
     names = []
     for scenario in cfg["scenarios"]:
         for h in cfg["header_sizes"]:
             for p in cfg["payload_sizes"]:
-                if (scenario, h, p) in available:
+                key = (scenario, h, p)
+                if key not in available:
+                    continue
+                if isinstance(available, dict):
+                    names.extend(
+                        n for n in available[key]
+                        if _matches_align_pad(n, aligns, paddings)
+                    )
+                else:
                     names.append(f"BM_PacketScenario/{scenario}/h{h}/p{p}")
     return names
 
@@ -175,7 +199,17 @@ def build_filter(cfg):
     scen = "|".join(re.escape(s) for s in cfg["scenarios"])
     hs = "|".join(str(h) for h in cfg["header_sizes"])
     ps = "|".join(str(p) for p in cfg["payload_sizes"])
-    return rf"^BM_PacketScenario/({scen})/h({hs})/p({ps})$"
+    aligns = cfg.get("aligns")
+    paddings = cfg.get("paddings")
+    a_part = (
+        rf"/a({'|'.join(str(a) for a in aligns)})"
+        if aligns else r"(?:/a\d+)?"
+    )
+    pad_part = (
+        rf"/pad({'|'.join(str(x) for x in paddings)})"
+        if paddings else r"(?:/pad\d+)?"
+    )
+    return rf"^BM_PacketScenario/({scen})/h({hs}){a_part}/p({ps}){pad_part}$"
 
 
 def parse_cpu_list(text):
@@ -1158,6 +1192,34 @@ def write_meta(cfg, env_meta, system, run_dir, rounds, names, log,
     out_meta.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return meta
 
+
+# --- Console warnings -------------------------------------------------------
+
+
+def _use_color(stream=None):
+    stream = sys.stderr if stream is None else stream
+    return (
+        not os.environ.get("NO_COLOR")
+        and hasattr(stream, "isatty")
+        and stream.isatty()
+    )
+
+
+def warn_line(message, stream=None):
+    """Print a warning line, using yellow ANSI color on a TTY."""
+    stream = sys.stderr if stream is None else stream
+    text = f"\033[33m{message}\033[0m" if _use_color(stream) else message
+    print(text, file=stream)
+
+
+def warn_env_issues(env_meta, stream=None):
+    """Emit warnings for skipped environment settings and topology hazards."""
+    for key, reason in (env_meta.get("skipped") or {}).items():
+        warn_line(f"[env] WARNING {key} not applied: {reason}", stream=stream)
+    for warning in (env_meta.get("topology") or {}).get("warnings", []):
+        warn_line(f"[env] WARNING {warning}", stream=stream)
+
+
 # --- Dry run --------------------------------------------------------------
 
 
@@ -1307,6 +1369,7 @@ def main(argv):
                   file=sys.stderr)
         adapter = make_adapter()
         env_meta = adapter.apply(cfg["env"])
+        warn_env_issues(env_meta)
         try:
             failures = execute_plan(
                 adapter, binary, cfg, names, rounds, filter_re, run_dir, log)
@@ -1333,8 +1396,7 @@ def main(argv):
                 for key, note in restored.items():
                     print(f"[env] {key}: {note}", file=sys.stderr)
                 for key, note in failed.items():
-                    print(f"[env] WARNING {key} restore failed: {note}",
-                          file=sys.stderr)
+                    warn_line(f"[env] WARNING {key} restore failed: {note}")
             system = collect_system_info(adapter, cfg)
             write_meta(cfg, env_meta, system, run_dir, rounds, names, log,
                        failures, meta_path)

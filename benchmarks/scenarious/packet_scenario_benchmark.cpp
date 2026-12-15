@@ -72,12 +72,11 @@ struct ScenarioConfig {
 
 // Shift by a 64-byte cache line, a 4 KiB page, or both.
 static constexpr std::size_t paddings[] = {0, 64, 4096, 4160};
-// Two header sizes cover common telecom cases (GTP-U basic, plus room for an
-// extension header).
-static constexpr std::size_t headerLengths[] = {8, 16};
-// Payload sizes span cache levels, jumbo frames, L2/ERMS, and DRAM-bound buffers.
+// Header sizes cover common telecom cases up to 128 B.
+static constexpr std::size_t headerLengths[] = {8, 16, 32, 64, 128};
+// Payload sizes span cache levels, jumbo frames, and L2/ERMS.
 static constexpr std::size_t payloadLengths[] = {
-    64, 128, 512, 1500, 4096, 9000, 262144, 4194304};
+    64, 128, 512, 1500, 4096, 9000, 262144};
 // Use byte alignment (0) or require 16, 32, or 64-byte alignment for better
 // AVX/SSE perfomance.
 static constexpr std::int32_t aligns[] = {0, 16, 32, 64};

@@ -142,5 +142,43 @@ class NiceTests(unittest.TestCase):
             self.assertIn("failed to start", reason)
 
 
+class EnvWarningTests(unittest.TestCase):
+    def test_warn_env_issues_prints_plain_when_not_tty(self):
+        import io
+        buf = io.StringIO()
+        env_meta = {
+            "skipped": {"governor": "cpupower missing", "no_turbo": "EACCES"},
+            "topology": {"warnings": ["CPU2 shares a physical core with CPU8"]},
+        }
+        rx.warn_env_issues(env_meta, stream=buf)
+        out = buf.getvalue()
+        self.assertIn("[env] WARNING governor not applied: cpupower missing", out)
+        self.assertIn("[env] WARNING no_turbo not applied: EACCES", out)
+        self.assertIn("[env] WARNING CPU2 shares a physical core with CPU8", out)
+        self.assertNotIn("\033[", out)
+
+    def test_warn_line_uses_yellow_ansi_on_tty_unless_no_color(self):
+        import io
+
+        class TtyStringIO(io.StringIO):
+            def isatty(self):
+                return True
+
+        old_no_color = os.environ.pop("NO_COLOR", None)
+        try:
+            tty = TtyStringIO()
+            rx.warn_line("[env] WARNING test", stream=tty)
+            self.assertEqual(tty.getvalue(), "\033[33m[env] WARNING test\033[0m\n")
+
+            os.environ["NO_COLOR"] = "1"
+            tty_nc = TtyStringIO()
+            rx.warn_line("[env] WARNING test", stream=tty_nc)
+            self.assertEqual(tty_nc.getvalue(), "[env] WARNING test\n")
+        finally:
+            os.environ.pop("NO_COLOR", None)
+            if old_no_color is not None:
+                os.environ["NO_COLOR"] = old_no_color
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -48,7 +48,9 @@ DEFAULT_STATS = {
 # Logical metric name -> field in an observation.
 METRICS = {"cpu": "cpu_time_ns", "real": "real_time_ns"}
 
-NAME_RE = re.compile(r"^BM_PacketScenario/([^/]+)/h(\d+)/p(\d+)$")
+NAME_RE = re.compile(
+    r"^BM_PacketScenario/([^/]+)/h(\d+)(?:/a(\d+))?/p(\d+)(?:/pad(\d+))?$"
+)
 
 
 # --- Configuration --------------------------------------------------------
@@ -106,7 +108,7 @@ def read_measurements(path):
 
 def parse_benchmark_name(name):
     m = NAME_RE.match(name or "")
-    return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
+    return (m.group(1), int(m.group(2)), int(m.group(4))) if m else None
 
 
 def _clean(values):

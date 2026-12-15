@@ -38,7 +38,9 @@ PALETTE = [
     "#dd4477",  # Crimson Rose
 ]
 
-SCENARIO_RE = re.compile(r"^BM_PacketScenario/([^/]+)/h(\d+)/p(\d+)$")
+SCENARIO_RE = re.compile(
+    r"^BM_PacketScenario/([^/]+)/h(\d+)(?:/a(\d+))?/p(\d+)(?:/pad(\d+))?$"
+)
 METHOD_RE = re.compile(r"^(BM_\w+)/(\d+)")
 PERCENTILE_RE = re.compile(r"^p(\d+(?:\.\d+)?)$")
 
@@ -56,6 +58,7 @@ SCENARIO_LABELS = {
     "SSEEdgesMemcpyBody": "SSE2 edges + libc body",
     "ComposedSSE": "SSE2 aligned copy",
     "MemcpyEdgesSSEBody": "libc edges + SSE2 body",
+    "VioletCopy": "VioletCopy hybrid",
 }
 
 VARIANT_LABELS = {
@@ -140,7 +143,7 @@ def classify_method(name: str):
     match = SCENARIO_RE.match(name)
     if match:
         return "scenario", (match.group(1), int(match.group(2))), int(
-            match.group(3))
+            match.group(4))
 
     match = METHOD_RE.match(name)
     if not match:
