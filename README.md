@@ -83,6 +83,9 @@ bazel run //benchmarks/memory:memcpy_benchmark -- \
   --benchmark_filter='BM_Memcpy/4096' \
   --benchmark_format=json \
   --benchmark_out=results/memcpy-4096.json
+
+# You also can specify packet scenario benchmark SEED using env variable
+MEMCOPY_BENCH_SEED=228337 bazel run //benchmarks/scenarious:packet_scenario_benchmark
 ```
 
 Store the matching experiment metadata (scenario, algorithm, input size,
