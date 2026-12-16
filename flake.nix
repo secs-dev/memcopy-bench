@@ -51,6 +51,10 @@
               pkgs.llvmPackages.clang
               pkgs.git
               pkgs.gnumake
+              pkgs.cmake
+              pkgs.m4
+              pkgs.ninja
+              pkgs.pkg-config
             ];
 
             shellHook = ''

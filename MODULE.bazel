@@ -7,6 +7,27 @@ bazel_dep(name = "googletest", version = "1.18.0.bcr.1", dev_dependency = True)
 # Benchmark executables depend on this package, never libraries in lib/.
 bazel_dep(name = "google_benchmark", version = "1.9.5")
 
+# Used only by the opt-in Intel DSA benchmark.
+bazel_dep(name = "rules_foreign_cc", version = "0.17.0")
+
+foreign_tools = use_extension("@rules_foreign_cc//foreign_cc:extensions.bzl", "tools")
+foreign_tools.explicit()
+foreign_tools.cmake(mode = "system")
+foreign_tools.make(mode = "system")
+foreign_tools.m4(mode = "system")
+foreign_tools.ninja(mode = "system")
+foreign_tools.pkgconfig(mode = "system")
+
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+http_archive(
+    name = "intel_dto",
+    build_file_content = "filegroup(name = 'srcs', srcs = glob(['**']), visibility = ['//visibility:public'])",
+    sha256 = "583a92a5a2b69f8f4d1381f6b47d67bc73fbe723032a25bf666d9665a55b1745",
+    strip_prefix = "DTO-6ef831d9204f9156b1e816c7b603e7f0718193ce",
+    type = "tar.gz",
+    urls = ["https://codeload.github.com/intel/DTO/tar.gz/6ef831d9204f9156b1e816c7b603e7f0718193ce"],
+)
+
 # Generates compile_commands.json for clangd and clang-tidy. This is a
 # development-only tool and is not part of production or benchmark targets.
 # The pinned revision is the upstream Bazel 9 compatibility patch (PR #281),

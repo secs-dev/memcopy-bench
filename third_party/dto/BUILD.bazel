@@ -1,0 +1,17 @@
+load("@rules_foreign_cc//foreign_cc:defs.bzl", "cmake")
+
+cmake(
+    name = "dto_explicit",
+    lib_source = "@intel_dto//:srcs",
+    cache_entries = {
+        "CMAKE_BUILD_TYPE": "Release",
+        "DTO_ACCEL_CONFIG_SUPPORT": "OFF",
+        "DTO_NUMA_SUPPORT": "OFF",
+        "DTO_BUILD_EXPLICIT": "ON",
+        "DTO_BUILD_TESTS": "OFF",
+        "DTO_BUILD_TEST_APPS": "OFF",
+    },
+    out_shared_libs = ["libdto_explicit.so"],
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
