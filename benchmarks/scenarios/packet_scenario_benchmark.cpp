@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "lib/buffers/abstract_buffer.hpp"
+#include "lib/memory/align.h"
 #include "lib/memory/copy/copy.h"
 #include "lib/scenarios/scenarios.h"
 
@@ -140,7 +141,10 @@ void BM_PacketScenario(benchmark::State &state) {
       return;
     }
 
-    Scenario::copy(destination, payload, PayloadLen);
+    Scenario::copy(
+        memcopy_bench::memory::AssumeAligned<copyDataAlign>(destination),
+        memcopy_bench::memory::AssumeAligned<copyDataAlign>(payload),
+        PayloadLen);
     benchmark::DoNotOptimize(header);
     benchmark::DoNotOptimize(destination);
     benchmark::ClobberMemory();
