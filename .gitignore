@@ -13,9 +13,17 @@ compile_commands.json
 .vs
 
 # Reports and bench results
+reports/*
+!reports/.gitkeep
+results/*
+!results/.gitkeep
 
-reports/*.html
-results/*.json
+# Local experiment scratch
+.loop_exp/
+
+# Bazel / local caches
+/external
+.cache/
 
 # Python
 __pycache__/

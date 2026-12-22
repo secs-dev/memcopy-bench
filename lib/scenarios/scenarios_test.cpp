@@ -1,4 +1,4 @@
-#include "lib/scenarious/scenarios.h"
+#include "lib/scenarios/scenarios.h"
 
 #include <array>
 #include <cstddef>
@@ -77,6 +77,7 @@ const ScenarioCase kScenarios[] = {
          Small, 64,
          AlignTarget<Small, AVX2PrefetchAbove<1024>, Small, 32>>::copy,
      true},
+    {"VioletCopy", VioletCopy::copy, true},
 #endif
 };
 

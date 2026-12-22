@@ -1,0 +1,37 @@
+{
+  "name": "violet-quick",
+  "scenarios": [
+    "Memcpy",
+    "VioletCopy"
+  ],
+  "header_sizes": [
+    8
+  ],
+  "payload_sizes": [
+    64,
+    4096
+  ],
+  "aligns": [
+    0,
+    32
+  ],
+  "paddings": [
+    0
+  ],
+  "min_time": "0.1s",
+  "runs": 1,
+  "warmup_runs": 0,
+  "repetitions": 1,
+  "isolation": "batch",
+  "seed": 0,
+  "stats": {
+    "percentiles": [
+      5,
+      25,
+      50,
+      75,
+      95
+    ],
+    "trim": "none"
+  }
+}

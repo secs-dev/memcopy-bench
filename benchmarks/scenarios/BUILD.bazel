@@ -8,7 +8,7 @@ cc_binary(
     deps = [
         "//lib/buffers:abstract",
         "//lib/memory/copy:copy",
-        "//lib/scenarious:scenarios",
+        "//lib/scenarios:scenarios",
         "@google_benchmark//:benchmark",
     ],
 )

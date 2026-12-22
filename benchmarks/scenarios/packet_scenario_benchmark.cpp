@@ -1,5 +1,6 @@
 #include <benchmark/benchmark.h>
 
+#include <array>
 #include <cassert>
 #include <charconv>
 #include <cinttypes>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -15,7 +17,7 @@
 
 #include "lib/buffers/abstract_buffer.hpp"
 #include "lib/memory/copy/copy.h"
-#include "lib/scenarious/scenarios.h"
+#include "lib/scenarios/scenarios.h"
 
 namespace {
 
@@ -70,12 +72,11 @@ struct ScenarioConfig {
 
 // Shift by a 64-byte cache line, a 4 KiB page, or both.
 static constexpr std::size_t paddings[] = {0, 64, 4096, 4160};
-// Two header sizes cover common telecom cases (GTP-U basic, plus room for an
-// extension header).
-static constexpr std::size_t headerLengths[] = {8, 16};
-// Payload sizes span cache levels and jumbo frames.
-static constexpr std::size_t payloadLengths[] = {64,   128,  512,
-                                                 1500, 4096, 9000};
+// Header sizes cover common telecom cases up to 128 B.
+static constexpr std::size_t headerLengths[] = {8, 16, 32, 64, 128};
+// Payload sizes span cache levels, jumbo frames, and L2/ERMS.
+static constexpr std::size_t payloadLengths[] = {
+    64, 128, 512, 1500, 4096, 9000, 262144};
 // Use byte alignment (0) or require 16, 32, or 64-byte alignment for better
 // AVX/SSE perfomance.
 static constexpr std::int32_t aligns[] = {0, 16, 32, 64};
@@ -114,9 +115,10 @@ void BM_PacketScenario(benchmark::State &state) {
       (copyDataAlign - HeaderLen % copyDataAlign) % copyDataAlign;
   constexpr std::size_t sourceLen = packetSize + packetOffset;
 
-  BenchmarkArrays<sourceLen, Padding, PayloadLen, copyDataAlign> benchArrs;
-  auto *source = benchArrs.source + packetOffset;
-  auto *destination = benchArrs.dest;
+  auto benchArrs = std::make_unique<
+      BenchmarkArrays<sourceLen, Padding, PayloadLen, copyDataAlign>>();
+  auto *source = benchArrs->source + packetOffset;
+  auto *destination = benchArrs->dest;
 
   assert(reinterpret_cast<std::uintptr_t>(destination) % copyDataAlign == 0);
   assert(reinterpret_cast<std::uintptr_t>(source + HeaderLen) % copyDataAlign ==
@@ -206,6 +208,7 @@ static const bool RegisteredScenarios = [] {
   // the report) is a separate follow-up. Without this check, running on a host
   // that lacks AVX2 would SIGILL inside AVX2PrefetchAbove.
   if (__builtin_cpu_supports("avx2")) {
+    RegisterScenario<sc::VioletCopy>("VioletCopy");
     RegisterScenario<ComposedPrefetch>("ComposedPrefetch");
     RegisterScenario<ComposedStream>("ComposedStream");
     RegisterScenario<MemcpyEdgesAVXBody>("MemcpyEdgesAVXBody");
