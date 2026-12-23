@@ -1,23 +1,26 @@
 {
   "name": "violet-quick",
-  "scenarios": [
+  "workload": "PacketScenario",
+  "impls": [
     "Memcpy",
     "VioletCopy"
   ],
-  "header_sizes": [
-    8
-  ],
-  "payload_sizes": [
-    64,
-    4096
-  ],
-  "aligns": [
-    0,
-    32
-  ],
-  "paddings": [
-    0
-  ],
+  "params": {
+    "header": [
+      8
+    ],
+    "align": [
+      0,
+      32
+    ],
+    "payload": [
+      64,
+      4096
+    ],
+    "padding": [
+      0
+    ]
+  },
   "min_time": "0.1s",
   "runs": 1,
   "warmup_runs": 0,

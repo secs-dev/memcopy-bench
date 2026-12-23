@@ -164,6 +164,20 @@ class BuildStatsTests(unittest.TestCase):
         self.assertAlmostEqual(tp["p95"], 72 / time_summary["p05"],
                                places=3)
 
+    def test_infers_bytes_from_bytes_per_second(self):
+        name = "BM_Memset/StdMemset/size=4096/align=64/padding=0/value=0"
+        obs = [{
+            "round": 0, "warmup": False, "name": name, "repetition": 0,
+            "bytes": None, "status": "ok",
+            "cpu_time_ns": 100.0, "real_time_ns": 102.0,
+            "bytes_per_second": 4096.0 / 100.0 * 1e9,
+        }]
+        stats = bs.build_stats(obs, {"name": "demo", "runs": 1, "repetitions": 1})
+        entry = stats["benchmarks"][name]
+        self.assertEqual(entry["bytes"], 4096)
+        self.assertAlmostEqual(
+            entry["metrics"]["cpu"]["throughput_gbps"]["median"], 40.96, places=2)
+
     def test_gaps_and_warnings(self):
         stats = self.build()
         self.assertEqual(len(stats["gaps"]), 1)

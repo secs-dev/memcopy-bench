@@ -22,38 +22,38 @@ lint:
 # Run local verification (lint, tests, and sanitizers)
 check: lint test sanitizers
 
-# Run benchmarks (optional filter argument: `just bench BM_Memcpy` or `just bench "" results/my_bench.json`)
-bench filter="" out="":
-    bazel run //benchmarks/memory:memcpy_benchmark -- \
-        {{ if filter != "" { "--benchmark_filter=" + filter } else { "" } }} \
-        {{ if out != "" { "--benchmark_format=json --benchmark_out=$PWD/" + out } else { "" } }}
-
-# Run packet scenario benchmarks (optional seed, filter, and JSON output path)
-bench-scenario seed="" filter="" out="":
-    {{ if seed != "" { "MEMCOPY_BENCH_SEED=" + seed + " " } else { "" } }}bazel run //benchmarks/scenarios:packet_scenario_benchmark -- \
-        {{ if filter != "" { "--benchmark_filter=" + filter } else { "" } }} \
-        {{ if out != "" { "--benchmark_format=json --benchmark_out=$PWD/" + out } else { "" } }}
-
 # Generate interactive Plotly charts from benchmark results (uses active python3)
 plot input="results/all_methods_benchmark.json" output="reports":
     python3 plot/plot.py {{ input }} {{ output }}
 
-# Run benchmarks and immediately build plots
-bench-plot filter="" out="results/all_methods_benchmark.json" reports="reports":
-    just bench "{{ filter }}" "{{ out }}"
-    just plot "{{ out }}" "{{ reports }}"
+# Build a hand-written example binary under //experiments
+experiment-build target="memset_quick":
+    bazel build //experiments:{{ target }}
 
-# Run a multi-run experiment described by a JSON config (uses active python3)
+# Generate and build a minimal experiment binary under experiments/generated/ (uses active python3)
+experiment-gen config="scenarios/example_scenario.json":
+    python3 tools/gen_experiment.py {{ config }} --build
+
+# Build and run a multi-run experiment described by a JSON config (uses active python3)
 experiment config="scenarios/example_scenario.json" results="results" reports="reports":
-    python3 tools/run_experiment.py {{ config }} \
+    python3 tools/run_experiment.py {{ config }} --build \
         --results-dir {{ results }} --reports-dir {{ reports }}
+
+# Build as current user, then run under sudo (for governor/no_turbo/nice)
+experiment-sudo config="scenarios/example_scenario.json" results="results" reports="reports":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin="$(python3 tools/gen_experiment.py "{{ config }}" --build)"
+    sudo "$(command -v python3)" tools/run_experiment.py "{{ config }}" \
+        --binary "$bin" --results-dir "{{ results }}" --reports-dir "{{ reports }}"
+    sudo chown -R "$(id -u):$(id -g)" "{{ results }}"
 
 # Recompute statistics for the latest run of an experiment (uses active python3)
 stats config="scenarios/example_scenario.json" results="results":
     python3 tools/run_experiment.py {{ config }} \
         --results-dir {{ results }} --stats-only --skip-plot
 
-# Unit tests for the statistics layer (uses active python3)
+# Unit tests for experiment tooling (stats, report, environment; uses active python3)
 stats-test:
     python3 -m unittest discover -s tools/tests -v
 

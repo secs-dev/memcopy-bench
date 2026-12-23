@@ -2,6 +2,9 @@
 build -c opt
 build --copt=-O3
 
+# Fast non-benchmark builds for quick compile/test iteration.
+build:fast -c fastbuild
+
 # Keep CI logs readable and include failed test output.
 common:ci --announce_rc
 common:ci --color=yes

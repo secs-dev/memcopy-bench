@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Assemble one HTML report from a run's statistics, metadata, and plots.
+"""Assemble one interactive HTML report from a run's statistics and metadata.
 
-The experiment orchestrator writes ``stats.json``, ``meta.json`` and a set of
-Plotly ``*.html`` charts. This tool combines them into a single page:
+The experiment orchestrator writes ``stats.json`` and ``meta.json``. Each
+benchmark entry in ``stats.json`` carries generic ``workload``, ``impl``, and
+``params`` fields. This tool produces a single self-contained HTML page (loading
+Plotly from CDN) with:
 
 * system, experiment, run, and environment characteristics;
-* scenarios and payload sizes that were measured;
-* every generated plot, embedded so the report works as one file;
-* a data table under each plot, taken from ``stats.json``.
+* workloads, parameter sweeps, and implementations measured;
+* paired comparisons against a baseline implementation;
+* one interactive Plotly viewer with vertical switches on the left for every
+  varying dimension (X-axis, workload params, quantity, metric, view mode);
+* a data table underneath, synced to the currently selected slice.
 
-Examples
---------
-Manual invocation::
-
-    python tools/build_report.py \
-        results/demo/20260101T000000Z/stats.json reports \
-        --meta results/demo/20260101T000000Z/meta.json \
+Example
+-------
+    python tools/build_report.py \\
+        results/demo/20260101T000000Z/stats.json \\
+        --meta results/demo/20260101T000000Z/meta.json \\
         --output reports/demo_report.html
-
-Use ``--link-plots`` instead of embedding to keep plot files external.
 """
 from __future__ import annotations
 
@@ -26,11 +26,9 @@ import argparse
 import html
 import json
 import math
-import os
 import re
 import statistics
 import sys
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,109 +37,19 @@ try:
 except ImportError:  # pragma: no cover - optional when run without scipy
     _scipy_wilcoxon = None
 
-STATS_PLOT_RE = re.compile(
-    r"^(?P<prefix>packet_scenario|copy)"
-    r"(?:_h(?P<header>\d+))?"
-    r"_(?P<quantity>throughput|time)"
-    r"_(?P<metric>cpu|real)"
-    r"_(?P<variant>mean_std|median_percentiles)\.html$")
-LEGACY_SCENARIO_RE = re.compile(
-    r"^packet_scenario_h(\d+)_(throughput|time)(?:_(cpu|real))?\.html$")
-LEGACY_METHOD_RE = re.compile(
-    r"^copy(_fixed)?_(throughput|time)(?:_(cpu|real))?\.html$")
-
-
-@dataclass
-class Plot:
-    path: Path
-    category: str  # "scenario" | "dynamic" | "fixed"
-    header: int | None  # set only for legacy per-H scenario plots
-    fixed: bool
-    quantity: str
-    metric: str
-    variant: str | None = None  # "mean_std" | "median_percentiles"
-
-    @property
-    def title(self) -> str:
-        is_scenario = self.category == "scenario"
-        axis = "Payload Size" if is_scenario else "Buffer Size"
-        which = "Packet" if is_scenario else "Memory"
-        if is_scenario and self.header is not None:
-            suffix = f" (H={self.header})"
-        elif not is_scenario:
-            suffix = " (Fixed Size)" if self.fixed else " (Dynamic Size)"
-        else:
-            suffix = ""
-        variant = (f" — {VARIANT_LABELS[self.variant]}"
-                   if self.variant else "")
-        return (f"{which} {QUANTITY_LABELS[self.quantity]} vs {axis}"
-                f"{suffix} [{METRIC_LABELS.get(self.metric, self.metric)}]"
-                f"{variant}")
-
-
-def classify_plot_file(path: Path) -> Plot | None:
-    name = path.name
-    m = STATS_PLOT_RE.match(name)
-    if m:
-        header_str = m.group("header")
-        return Plot(
-            path=path,
-            category=("scenario" if m.group("prefix") == "packet_scenario"
-                      else "dynamic"),
-            header=int(header_str) if header_str else None,
-            fixed=False,
-            quantity=m.group("quantity"),
-            metric=m.group("metric"),
-            variant=m.group("variant"),
-        )
-    m = LEGACY_SCENARIO_RE.match(name)
-    if m:
-        return Plot(
-            path=path,
-            category="scenario",
-            header=int(m.group(1)),
-            fixed=False,
-            quantity=m.group(2),
-            metric=m.group(3) or "real",
-        )
-    m = LEGACY_METHOD_RE.match(name)
-    if m:
-        fixed = bool(m.group(1))
-        return Plot(
-            path=path,
-            category="fixed" if fixed else "dynamic",
-            header=None,
-            fixed=fixed,
-            quantity=m.group(2),
-            metric=m.group(3) or "real",
-        )
-    return None
-
-
 PERCENTILE_RE = re.compile(r"^p(\d+(?:\.\d+)?)$")
-METHOD_RE = re.compile(r"^(BM_\w+)/(\d+)")
 
 METRIC_LABELS = {"cpu": "CPU time", "real": "Real time"}
-QUANTITY_LABELS = {"throughput": "Throughput", "time": "Copy time"}
-QUANTITY_UNITS = {"throughput": "GB/s", "time": "ns"}
-VARIANT_LABELS = {
-    "mean_std": "mean ± std",
-    "median_percentiles": "median and percentiles",
+QUANTITY_LABELS = {
+    "throughput_gbps": "Throughput",
+    "time_ns": "Time",
+}
+QUANTITY_UNITS = {
+    "throughput_gbps": "GB/s",
+    "time_ns": "ns",
 }
 
-SCENARIO_LABELS = {
-    "Naive": "Naive byte loop",
-    "Memcpy": "libc memcpy (baseline)",
-    "Small": "Small overlapping copy",
-    "Words64": "64-bit word copy",
-    "ComposedPrefetch": "AVX2 + 4x unroll + prefetch",
-    "ComposedStream": "AVX2 streaming (non-temporal stores)",
-    "MemcpyEdgesAVXBody": "libc edges + AVX2/prefetch body",
-    "AVXEdgesMemcpyBody": "AVX2/prefetch edges + libc body",
-    "SSEEdgesMemcpyBody": "SSE2 edges + libc body",
-    "ComposedSSE": "SSE2 aligned copy",
-    "MemcpyEdgesSSEBody": "libc edges + SSE2 body",
-}
+PLOTLY_CDN_URL = "https://cdn.plot.ly/plotly-2.35.2.min.js"
 
 SYSTEM_HIDDEN_KEYS = {"git_sha", "git_commit", "git_revision", "revision"}
 
@@ -195,57 +103,9 @@ def data_table(headers: list[str], rows: list[list]) -> str:
             f"</table></div>")
 
 
-# --- Input -----------------------------------------------------------------
-
-
 def read_json(path: Path) -> dict:
     with path.open(encoding="utf-8") as f:
         return json.load(f)
-
-
-def discover_plots(plots_dir: Path, output: Path) -> tuple[list[Plot], list[Path]]:
-    plots, skipped = [], []
-    if not plots_dir.exists():
-        return plots, skipped
-    for path in sorted(plots_dir.glob("*.html")):
-        if path.resolve() == output.resolve() or "report" in path.name.lower():
-            continue
-        plot = classify_plot_file(path)
-        if plot is None:
-            skipped.append(path)
-            continue
-        plots.append(plot)
-    plots.sort(key=lambda p: (
-        0 if p.category == "scenario" else 1,
-        p.header or 0,
-        0 if p.quantity == "throughput" else 1,
-        0 if p.metric == "cpu" else 1,
-        0 if p.variant == "mean_std" else 1,
-    ))
-    return plots, skipped
-
-
-# --- Statistics tables ------------------------------------------------------
-
-
-def benchmark_meta(name: str, entry: dict) -> dict:
-    if entry.get("scenario") is not None:
-        return {
-            "kind": "scenario",
-            "method": entry["scenario"],
-            "header": entry.get("header"),
-            "size": entry.get("payload"),
-        }
-    match = METHOD_RE.match(name)
-    if not match:
-        return {"kind": "other", "method": name, "header": None, "size": None}
-    raw, size = match.group(1), int(match.group(2))
-    return {
-        "kind": "fixed" if raw.endswith("_Fixed") else "dynamic",
-        "method": raw.removesuffix("_Fixed"),
-        "header": None,
-        "size": size,
-    }
 
 
 def percentile_keys(summaries: list[dict]) -> list[str]:
@@ -256,80 +116,77 @@ def percentile_keys(summaries: list[dict]) -> list[str]:
     return sorted(keys, key=lambda key: float(key[1:]))
 
 
-def plot_rows(stats: dict, plot: Plot):
-    rows = []
+def _sort_key(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return (0, float(value), "")
+    return (1, 0.0, str(value))
+
+
+def entry_meta(name: str, entry: dict) -> dict:
+    """Return generic ``{workload, impl, params}`` for a stats.json entry."""
+    workload = entry.get("workload")
+    impl = entry.get("impl")
+    params = entry.get("params")
+    if not workload or not impl or not isinstance(params, dict):
+        raise ValueError(
+            f"benchmark {name!r} is missing required generic fields "
+            "(workload, impl, params)")
+    return {"workload": str(workload), "impl": str(impl), "params": dict(params)}
+
+
+def build_viewer_payload(stats: dict) -> dict:
+    """Pack generic benchmark series and cache info for the Plotly viewer."""
+    records = []
+    workloads: list[str] = []
+    seen_workloads: set[str] = set()
     for name, entry in sorted(stats.get("benchmarks", {}).items()):
-        meta = benchmark_meta(name, entry)
-        if plot.category == "scenario":
-            if meta["kind"] != "scenario":
+        meta = entry_meta(name, entry)
+        workload = meta["workload"]
+        if workload not in seen_workloads:
+            seen_workloads.add(workload)
+            workloads.append(workload)
+        metrics_out = {}
+        for metric, block in (entry.get("metrics") or {}).items():
+            if not isinstance(block, dict):
                 continue
-            if plot.header is not None and meta["header"] != plot.header:
-                continue
-        elif meta["kind"] != plot.category:
-            continue
+            metric_data: dict = {}
+            for key, value in block.items():
+                if key == "per_round_median_ns":
+                    continue
+                if isinstance(value, dict) and value.get("n") is not None:
+                    metric_data[key] = value
+                elif isinstance(value, (int, float)) and math.isfinite(value):
+                    metric_data[key] = value
+            if metric_data:
+                metrics_out[metric] = metric_data
+        records.append({
+            "name": name,
+            "workload": workload,
+            "impl": meta["impl"],
+            "params": meta["params"],
+            "bytes": entry.get("bytes"),
+            "metrics": metrics_out,
+        })
 
-        block = (entry.get("metrics") or {}).get(plot.metric) or {}
-        summary = block.get(
-            "throughput_gbps" if plot.quantity == "throughput" else "time_ns"
-        ) or {}
-        if not summary:
-            continue
-        rows.append((meta, entry, block, summary))
-
-    rows.sort(key=lambda item: (
-        str(item[0]["method"]), item[0]["size"] or 0, item[0]["header"] or 0))
-    return rows
+    caches = (stats.get("environment") or {}).get("caches") or []
+    return {
+        "workloads": workloads,
+        "records": records,
+        "caches": caches,
+        "metricLabels": METRIC_LABELS,
+        "quantityLabels": QUANTITY_LABELS,
+        "quantityUnits": QUANTITY_UNITS,
+    }
 
 
-def render_plot_table(stats: dict, plot: Plot) -> tuple[str, int]:
-    rows = plot_rows(stats, plot)
-    if not rows:
-        return '<p class="muted">No matching rows in stats.json.</p>', 0
-
-    keys = percentile_keys([summary for _, _, _, summary in rows])
-    scenario = plot.category == "scenario"
-    headers = ["Scenario" if scenario else "Method"]
-    if scenario:
-        headers.append("H")
-    headers += ["Payload" if scenario else "Size", "Bytes", "n", "mean", "std",
-                "median", "min", "max", "cv", "CI95"]
-    headers += keys
-    if plot.quantity == "time":
-        headers += ["σ within", "σ between"]
-
-    table_rows = []
-    for meta, entry, block, summary in rows:
-        ci = summary.get("ci95_mean")
-        row = [meta["method"]]
-        if scenario:
-            row.append(meta["header"])
-        row += [
-            meta["size"], entry.get("bytes"), summary.get("n"),
-            summary.get("mean"), summary.get("std"), summary.get("median"),
-            summary.get("min"), summary.get("max"), summary.get("cv"),
-            "—" if not ci else f"{fmt(ci[0])} … {fmt(ci[1])}",
-        ]
-        row += [summary.get(key) for key in keys]
-        if plot.quantity == "time":
-            row += [block.get("sigma_within_ns"),
-                    block.get("sigma_between_ns")]
-        table_rows.append(row)
-
-    unit = QUANTITY_UNITS[plot.quantity]
-    return (f'<p class="muted">Values in {unit}. '
-            f"{len(table_rows)} rows.</p>"
-            + data_table(headers, table_rows)), len(table_rows)
+def json_for_script_tag(data: dict) -> str:
+    return json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
 
 
 # --- Report sections --------------------------------------------------------
 
 
-def scenario_label(name: str) -> str:
-    return SCENARIO_LABELS.get(name, name)
-
-
 def readable_env(env) -> str:
-    """Turn the structured ``env`` object into one readable line."""
     if not isinstance(env, dict):
         return fmt(env)
     parts = []
@@ -349,12 +206,9 @@ def readable_env(env) -> str:
 
 
 def experiment_items(experiment: dict) -> dict:
-    """Readable view of the experiment config."""
     items = {}
     for key, value in experiment.items():
-        if key == "scenarios" and isinstance(value, list):
-            items["scenarios"] = ", ".join(scenario_label(s) for s in value)
-        elif key == "env":
+        if key == "env":
             items["env"] = readable_env(value)
         else:
             items[key] = value
@@ -365,7 +219,6 @@ def topology_section(topology: dict) -> str:
     if not topology:
         return ""
     parts = []
-
     if topology.get("warnings"):
         parts.append("<ul>" + "".join(
             f"<li><b>{esc(w)}</b></li>" for w in topology["warnings"]) + "</ul>")
@@ -469,33 +322,33 @@ def system_section(meta: dict | None, stats: dict) -> str:
     return "\n".join(parts)
 
 
-def scenario_section(stats: dict) -> str:
-    benchmarks = stats.get("benchmarks") or {}
-    by_scenario: dict[str, list[dict]] = {}
-    methods: dict[str, list[int]] = {}
-    for name, entry in benchmarks.items():
-        meta = benchmark_meta(name, entry)
-        if meta["kind"] == "scenario":
-            by_scenario.setdefault(meta["method"], []).append(entry)
-        else:
-            methods.setdefault(meta["method"], []).append(meta["size"])
+def workloads_section(stats: dict) -> str:
+    by_workload: dict[str, dict] = {}
+    for name, entry in stats.get("benchmarks", {}).items():
+        meta = entry_meta(name, entry)
+        wl = by_workload.setdefault(
+            meta["workload"], {"impls": set(), "count": 0, "params": {}})
+        wl["impls"].add(meta["impl"])
+        wl["count"] += 1
+        for k, v in meta["params"].items():
+            wl["params"].setdefault(k, set()).add(v)
 
     parts = []
-    if by_scenario:
+    if by_workload:
         rows = []
-        for scenario, entries in sorted(by_scenario.items()):
-            headers = sorted({e.get("header") for e in entries})
-            payloads = sorted({e.get("payload") for e in entries})
-            rows.append([scenario_label(scenario), len(entries), headers,
-                         payloads])
+        for workload, info in sorted(by_workload.items()):
+            param_summary = "; ".join(
+                f"{k}={sorted(vs, key=_sort_key)}"
+                for k, vs in info["params"].items()
+            )
+            rows.append([
+                workload,
+                ", ".join(sorted(info["impls"])),
+                info["count"],
+                param_summary or "—",
+            ])
         parts.append(data_table(
-            ["Scenario", "Benchmarks", "Header sizes", "Payload sizes"], rows))
-    if methods:
-        rows = [[method, len(sizes), min(sizes), max(sizes)]
-                for method, sizes in sorted(methods.items())]
-        parts.append("<h3>Method benchmarks</h3>")
-        parts.append(data_table(
-            ["Method", "Benchmarks", "Min size", "Max size"], rows))
+            ["Workload", "Implementations", "Benchmarks", "Parameters"], rows))
 
     totals = stats.get("totals") or {}
     config = stats.get("config") or {}
@@ -534,8 +387,10 @@ def warnings_section(stats: dict) -> str:
     return "\n".join(parts)
 
 
+# --- Paired comparisons ----------------------------------------------------
+
+
 def method_jitter(block: dict) -> float:
-    """Relative MAD jitter from per-round medians (fallback to overall MAD)."""
     round_medians = block.get("per_round_median_ns") or {}
     vals = [float(v) for v in round_medians.values()
             if isinstance(v, (int, float)) and math.isfinite(v) and v > 0]
@@ -552,7 +407,6 @@ def method_jitter(block: dict) -> float:
 
 
 def wilcoxon_p_value(row_block: dict, col_block: dict) -> float | None:
-    """Two-sided paired Wilcoxon signed-rank p-value across common rounds."""
     if _scipy_wilcoxon is None:
         return None
     row_rounds = row_block.get("per_round_median_ns") or {}
@@ -580,11 +434,6 @@ def wilcoxon_p_value(row_block: dict, col_block: dict) -> float | None:
 def paired_comparison(row_block: dict, col_block: dict,
                       min_delta: float = 0.02,
                       alpha: float = 0.05) -> tuple[str, float, float, float | None]:
-    """Compare row method vs col method using MAD-jitter delta and Wilcoxon p.
-
-    Returns (verdict, pct_speedup, delta, p_value) where verdict is 'WIN',
-    'TIE', or 'LOSS' and positive pct_speedup means row is faster than col.
-    """
     row_med = (row_block.get("time_ns") or {}).get("median")
     col_med = (col_block.get("time_ns") or {}).get("median")
     if not (isinstance(row_med, (int, float)) and isinstance(col_med, (int, float))
@@ -605,82 +454,77 @@ def paired_comparison(row_block: dict, col_block: dict,
     return verdict, diff * 100.0, delta, p_val
 
 
-def find_baseline_method(methods: list[str]) -> str | None:
-    """Pick the baseline method name (preferring Memcpy) from available methods."""
-    for candidate in ("Memcpy", "BM_Memcpy", "memcpy"):
-        if candidate in methods:
+def find_baseline_impl(impls: list[str]) -> str | None:
+    for candidate in ("Memcpy", "stdmemset", "baseline", "Baseline"):
+        if candidate in impls:
             return candidate
-    for name in methods:
-        if "memcpy" in name.lower():
+    for name in impls:
+        if "baseline" in name.lower() or "memcpy" in name.lower():
             return name
-    return methods[0] if methods else None
+    return impls[0] if impls else None
 
 
 def paired_comparisons_section(stats: dict) -> str:
-    """Render per-header tables comparing each method against Memcpy."""
-    grouped: dict[tuple[int | None, int], dict[str, dict]] = {}
-    all_methods: set[str] = set()
+    by_workload: dict[str, dict[tuple, dict[str, dict]]] = {}
+    impls_by_wl: dict[str, set[str]] = {}
     for name, entry in stats.get("benchmarks", {}).items():
-        meta = benchmark_meta(name, entry)
-        size = meta.get("size")
-        if size is None:
-            continue
+        meta = entry_meta(name, entry)
         metrics = entry.get("metrics") or {}
         block = metrics.get("cpu") or metrics.get("real") or {}
         if not (block.get("time_ns") or {}).get("median"):
             continue
-        method = str(meta["method"])
-        all_methods.add(method)
-        grouped.setdefault((meta.get("header"), int(size)), {})[method] = block
+        param_key = tuple(sorted(
+            (k, v) for k, v in meta["params"].items()
+        ))
+        wl = meta["workload"]
+        impls_by_wl.setdefault(wl, set()).add(meta["impl"])
+        by_workload.setdefault(wl, {}).setdefault(
+            param_key, {})[meta["impl"]] = block
 
-    if not grouped:
+    if not by_workload:
         return '<p class="muted">No benchmarks available for comparison.</p>'
 
-    baseline = find_baseline_method(sorted(all_methods))
-    if baseline is None:
-        return '<p class="muted">No baseline method found for comparison.</p>'
-
-    by_header: dict[int | None, list[tuple[int, dict[str, dict]]]] = {}
-    for (header, size), methods in sorted(grouped.items()):
-        if baseline not in methods or len(methods) < 2:
+    blocks = []
+    for wl in sorted(by_workload):
+        groups = by_workload[wl]
+        baseline = find_baseline_impl(sorted(impls_by_wl.get(wl, set())))
+        if baseline is None:
             continue
-        by_header.setdefault(header, []).append((size, methods))
-
-    if not by_header:
-        return (f'<p class="muted">Need {esc(baseline)} and at least one other '
-                "method per size for comparisons.</p>")
-
-    blocks = [
-        f'<p class="muted">Speedup vs <strong>{esc(baseline)}</strong> using '
-        '<code>Δ = max(1.5 × 1.4826 × MAD / median, 2.0%)</code> '
-        'from per-round CPU medians. <strong>WIN</strong> = faster than '
-        f'{esc(baseline)} by &gt; Δ; <strong>LOSS</strong> = slower by &gt; Δ; '
-        '<strong>TIE</strong> = within ±Δ.</p>'
-    ]
-    for header, items in sorted(
-            by_header.items(), key=lambda kv: (-1 if kv[0] is None else kv[0])):
+        eligible = [
+            (pkey, impl_map) for pkey, impl_map in sorted(
+                groups.items(),
+                key=lambda kv: tuple(_sort_key(v) for _, v in kv[0]))
+            if baseline in impl_map and len(impl_map) >= 2
+        ]
+        if not eligible:
+            continue
         others = sorted({
-            m for _, methods in items for m in methods if m != baseline
+            m for _, impl_map in eligible for m in impl_map if m != baseline
         })
-        if not others:
-            continue
-        label = f"Header H={header}" if header is not None else "All sizes"
-        head_cells = (f"<th>Payload / Size</th><th>{esc(baseline)} (ns)</th>"
+        blocks.append(
+            f"<h3>{esc(wl)} — speedup vs <strong>{esc(baseline)}</strong></h3>"
+            '<p class="muted"><code>Δ = max(1.5 × 1.4826 × MAD / median, 2.0%)</code> '
+            'from per-round CPU medians. <strong>WIN</strong> = faster by &gt; Δ; '
+            '<strong>LOSS</strong> = slower by &gt; Δ; '
+            '<strong>TIE</strong> = within ±Δ.</p>'
+        )
+        head_cells = (f"<th>Parameters</th><th>{esc(baseline)} (ns)</th>"
                       + "".join(f"<th>{esc(m)}</th>" for m in others))
         rows_html = []
-        for size, methods in items:
-            base_block = methods[baseline]
+        for pkey, impl_map in eligible:
+            param_label = ", ".join(f"{k}={v}" for k, v in pkey) or "default"
+            base_block = impl_map[baseline]
             base_med = base_block["time_ns"]["median"]
-            cells = [f"<td>{size} B</td>", f"<td>{fmt(base_med)}</td>"]
+            cells = [f"<td>{esc(param_label)}</td>", f"<td>{fmt(base_med)}</td>"]
             for m in others:
-                if m not in methods:
+                if m not in impl_map:
                     cells.append('<td class="cmp-diag">—</td>')
                     continue
                 verdict, pct, delta, p_val = paired_comparison(
-                    methods[m], base_block)
+                    impl_map[m], base_block)
                 cls = {"WIN": "cmp-win", "TIE": "cmp-tie",
                        "LOSS": "cmp-loss"}[verdict]
-                cand_med = methods[m]["time_ns"]["median"]
+                cand_med = impl_map[m]["time_ns"]["median"]
                 p_str = f"p={p_val:.3g}" if p_val is not None else "p=n/a"
                 tip = (f"Δ={delta * 100:.1f}%, {p_str}, "
                        f"{m}={fmt(cand_med)} ns, "
@@ -692,21 +536,16 @@ def paired_comparisons_section(stats: dict) -> str:
                     f"{verdict} {pct:+.1f}%{p_badge}</td>")
             rows_html.append("<tr>" + "".join(cells) + "</tr>")
         blocks.append(
-            f"<h3>{esc(label)}</h3>"
             f'<div class="table-wrap"><table class="data cmp-matrix">'
             f"<thead><tr>{head_cells}</tr></thead>"
             f"<tbody>{''.join(rows_html)}</tbody></table></div>")
-    return "\n".join(blocks)
+
+    return "\n".join(blocks) or (
+        '<p class="muted">Need a baseline and at least one other '
+        "implementation per parameter point for comparisons.</p>")
 
 
-def embed_plot(plot: Plot, output: Path, link: bool) -> str:
-    if link:
-        src = os.path.relpath(plot.path, output.parent)
-        return (f'<iframe class="plot" loading="lazy" '
-                f'src="{esc(src)}"></iframe>')
-    content = plot.path.read_text(encoding="utf-8")
-    return (f'<iframe class="plot" loading="lazy" '
-            f'srcdoc="{html.escape(content, quote=True)}"></iframe>')
+# --- CSS & JS --------------------------------------------------------------
 
 
 CSS = """
@@ -717,7 +556,7 @@ body { margin: 0; padding: 24px 32px 64px; font: 14px/1.5 system-ui,
        background: #f6f7f9; }
 header { margin-bottom: 18px; }
 h1 { margin: 0 0 4px; font-size: 28px; }
-h2 { margin: 36px 0 10px; font-size: 21px; border-bottom: 2px solid #d9dee7;
+h2 { margin: 0 0 12px; font-size: 21px; border-bottom: 2px solid #d9dee7;
      padding-bottom: 6px; }
 h3 { margin: 22px 0 8px; font-size: 16px; }
 a { color: #0b5cad; text-decoration: none; }
@@ -738,52 +577,582 @@ table.data th { background: #eef2f7; position: sticky; top: 0; }
 table.data tbody tr:nth-child(even) { background: #fafbfd; }
 table.kv th { background: #f4f6f9; }
 pre { margin: 0; white-space: pre-wrap; font-size: 12px; }
-iframe.plot { width: 100%; height: 660px; border: 1px solid #dce2ea;
-              border-radius: 8px; background: #fff; }
 ul { margin: 8px 0; padding-left: 22px; }
-details.cmp-group { margin: 10px 0 16px; border: 1px solid #dfe4ec;
-                    border-radius: 8px; padding: 8px 14px; background: #fafbfd; }
-details.cmp-group > summary { cursor: pointer; padding: 4px 0; }
 table.cmp-matrix td, table.cmp-matrix th { text-align: center; font-size: 13px; }
-table.cmp-matrix tbody th { text-align: left; background: #f4f6f9; }
 td.cmp-win { background: #e8f5e9; color: #1b5e20; font-weight: 600; }
 td.cmp-tie { background: #f4f6f9; color: #5d6b82; }
 td.cmp-loss { background: #ffebee; color: #b71c1c; font-weight: 600; }
 td.cmp-diag { background: #eef2f7; color: #8c98ab; }
+
+.viewer { display: flex; gap: 18px; align-items: flex-start; margin-top: 10px; }
+aside.controls { width: 196px; flex: 0 0 196px; display: flex;
+                 flex-direction: column; gap: 14px; }
+fieldset.switch-group { border: 1px solid #dce2ea; border-radius: 8px;
+                        padding: 8px; margin: 0; background: #fafbfd; }
+fieldset.switch-group legend { font-size: 11px; font-weight: 700;
+                               text-transform: uppercase; letter-spacing: .04em;
+                               color: #41506a; padding: 0 4px; }
+.switch-list { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
+label.switch-opt { display: block; cursor: pointer; position: relative; }
+label.switch-opt input { position: absolute; opacity: 0; pointer-events: none; }
+label.switch-opt span { display: block; padding: 5px 10px; border-radius: 6px;
+                        border: 1px solid transparent; font-size: 13px;
+                        color: #24324a; background: transparent;
+                        transition: background .12s, color .12s, border-color .12s; }
+label.switch-opt:hover span { background: #e9eef6; }
+label.switch-opt input:checked + span { background: #0b5cad; color: #fff;
+                                        font-weight: 600; }
+label.switch-opt input:focus-visible + span { outline: 2px solid #0b5cad;
+                                              outline-offset: 2px; }
+.fixed-params { font-size: 12px; color: #5d6b82; padding: 6px 8px;
+                border: 1px dashed #dce2ea; border-radius: 8px; }
+.viewer-main { flex: 1 1 auto; min-width: 0; }
+#plotly-chart { width: 100%; height: 560px; border: 1px solid #dce2ea;
+                border-radius: 8px; background: #fff; }
+.chart-meta { margin: 6px 0 0; font-size: 12px; color: #5d6b82; }
+@media (max-width: 820px) {
+  .viewer { flex-direction: column; }
+  aside.controls { width: 100%; flex: none; flex-direction: row; flex-wrap: wrap; }
+  fieldset.switch-group { min-width: 140px; flex: 1 1 140px; }
+}
+"""
+
+VIEWER_JS = r"""
+(function () {
+  "use strict";
+  const DATA = JSON.parse(document.getElementById("report-data").textContent);
+  const PALETTE = [
+    "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b",
+    "#e377c2", "#7f7f7f", "#bcbd22", "#17becf", "#3366cc", "#dc3912",
+    "#109618", "#990099", "#0099c6", "#dd4477"
+  ];
+  const SIZE_PARAMS = new Set(["payload", "size", "bytes", "len", "length", "buffer_size"]);
+  const VIEW_OPTIONS = [
+    { value: "mean_std", label: "mean ± std" },
+    { value: "median_percentiles", label: "median + percentiles" }
+  ];
+
+  const controlsEl = document.getElementById("viewer-controls");
+  const chartEl = document.getElementById("plotly-chart");
+  const metaEl = document.getElementById("chart-meta");
+  const tableEl = document.getElementById("plot-table");
+
+  if (!DATA.records.length) {
+    chartEl.innerHTML = '<p class="muted" style="padding:16px">No benchmarks in stats.json.</p>';
+    return;
+  }
+
+  function sortValues(vals) {
+    const allNum = vals.every(v => typeof v === "number" && Number.isFinite(v));
+    if (allNum) return vals.slice().sort((a, b) => a - b);
+    return vals.slice().sort((a, b) => String(a).localeCompare(String(b)));
+  }
+
+  function fmtNum(v) {
+    if (v === null || v === undefined) return "—";
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) return String(v);
+      const a = Math.abs(v);
+      if (Number.isInteger(v)) return v.toLocaleString();
+      if (a >= 1000) return v.toLocaleString(undefined, { maximumFractionDigits: 2 });
+      if (a >= 1) return v.toFixed(3);
+      if (a === 0) return "0";
+      return v.toPrecision(4);
+    }
+    return String(v);
+  }
+
+  function fmtBytes(n) {
+    if (n >= 1048576) return Math.round(n / 1048576) + " MB";
+    if (n >= 1024) return Math.round(n / 1024) + " KB";
+    return n + " B";
+  }
+
+  function escHtml(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function workloadInfo(wl) {
+    const recs = DATA.records.filter(r => r.workload === wl);
+    const paramKeys = [];
+    const paramVals = new Map();
+    const metricsSet = new Set();
+    const quantitiesSet = new Set();
+    const implsSet = new Set();
+
+    for (const r of recs) {
+      implsSet.add(r.impl);
+      for (const [k, v] of Object.entries(r.params || {})) {
+        if (!paramVals.has(k)) {
+          paramKeys.push(k);
+          paramVals.set(k, new Map());
+        }
+        paramVals.get(k).set(String(v), v);
+      }
+      for (const [m, block] of Object.entries(r.metrics || {})) {
+        metricsSet.add(m);
+        for (const [q, val] of Object.entries(block || {})) {
+          if (val && typeof val === "object" && val.n !== undefined) {
+            quantitiesSet.add(q);
+          }
+        }
+      }
+    }
+
+    const params = {};
+    for (const k of paramKeys) {
+      params[k] = sortValues(Array.from(paramVals.get(k).values()));
+    }
+    const impls = Array.from(implsSet).sort();
+    const colorMap = {};
+    impls.forEach((im, i) => { colorMap[im] = PALETTE[i % PALETTE.length]; });
+
+    return {
+      records: recs,
+      paramKeys,
+      params,
+      metrics: Array.from(metricsSet).sort(),
+      quantities: Array.from(quantitiesSet).sort((a, b) => {
+        if (a === "throughput_gbps") return -1;
+        if (b === "throughput_gbps") return 1;
+        return a.localeCompare(b);
+      }),
+      impls,
+      colorMap
+    };
+  }
+
+  function defaultXParam(info) {
+    const cands = info.paramKeys.filter(k => info.params[k].length > 1);
+    if (!cands.length) return info.paramKeys[0] || null;
+    if (cands.includes("payload")) return "payload";
+    if (cands.includes("size")) return "size";
+    let best = cands[0];
+    let bestCount = -1;
+    for (const k of cands) {
+      const vals = info.params[k];
+      const allNum = vals.every(v => typeof v === "number");
+      const score = vals.length + (allNum ? 0.5 : 0);
+      if (score > bestCount) { best = k; bestCount = score; }
+    }
+    return best;
+  }
+
+  const state = {
+    workload: DATA.workloads[0],
+    xParam: null,
+    selected: {},
+    quantity: null,
+    metric: null,
+    view: "mean_std"
+  };
+
+  function ensureValidState(info) {
+    const xCands = info.paramKeys.filter(k => info.params[k].length > 1);
+    if (!state.xParam || !xCands.includes(state.xParam)) {
+      state.xParam = defaultXParam(info);
+    }
+    for (const k of info.paramKeys) {
+      const vals = info.params[k];
+      const cur = state.selected[k];
+      if (cur === undefined || !vals.some(v => String(v) === String(cur))) {
+        state.selected[k] = vals[0];
+      }
+    }
+    if (!state.metric || !info.metrics.includes(state.metric)) {
+      state.metric = info.metrics[0] || null;
+    }
+    if (!state.quantity || !info.quantities.includes(state.quantity)) {
+      state.quantity = info.quantities[0] || null;
+    }
+  }
+
+  function renderSwitchGroup(legend, name, options, currentValue, onChange) {
+    const fs = document.createElement("fieldset");
+    fs.className = "switch-group";
+    const lg = document.createElement("legend");
+    lg.textContent = legend;
+    fs.appendChild(lg);
+    const list = document.createElement("div");
+    list.className = "switch-list";
+    for (const opt of options) {
+      const lbl = document.createElement("label");
+      lbl.className = "switch-opt";
+      const input = document.createElement("input");
+      input.type = "radio";
+      input.name = name;
+      input.value = String(opt.value);
+      input.checked = String(opt.value) === String(currentValue);
+      input.addEventListener("change", () => {
+        if (input.checked) onChange(opt.value);
+      });
+      const span = document.createElement("span");
+      span.textContent = opt.label;
+      lbl.appendChild(input);
+      lbl.appendChild(span);
+      list.appendChild(lbl);
+    }
+    fs.appendChild(list);
+    return fs;
+  }
+
+  function renderControls(info) {
+    controlsEl.innerHTML = "";
+    if (DATA.workloads.length > 1) {
+      controlsEl.appendChild(renderSwitchGroup(
+        "Workload", "ctrl-workload",
+        DATA.workloads.map(w => ({ value: w, label: w })),
+        state.workload,
+        val => { state.workload = val; state.xParam = null; state.selected = {}; update(); }
+      ));
+    }
+
+    const xCands = info.paramKeys.filter(k => info.params[k].length > 1);
+    if (xCands.length > 1) {
+      controlsEl.appendChild(renderSwitchGroup(
+        "X-axis", "ctrl-xaxis",
+        xCands.map(k => ({ value: k, label: k })),
+        state.xParam,
+        val => { state.xParam = val; update(); }
+      ));
+    }
+
+    for (const k of info.paramKeys) {
+      if (k === state.xParam) continue;
+      if (info.params[k].length <= 1) continue;
+      controlsEl.appendChild(renderSwitchGroup(
+        k, "ctrl-param-" + k,
+        info.params[k].map(v => ({ value: v, label: String(v) })),
+        state.selected[k],
+        val => { state.selected[k] = val; update(); }
+      ));
+    }
+
+    if (info.quantities.length > 1) {
+      controlsEl.appendChild(renderSwitchGroup(
+        "Quantity", "ctrl-quantity",
+        info.quantities.map(q => ({
+          value: q,
+          label: DATA.quantityLabels[q] || q
+        })),
+        state.quantity,
+        val => { state.quantity = val; update(); }
+      ));
+    }
+
+    if (info.metrics.length > 1) {
+      controlsEl.appendChild(renderSwitchGroup(
+        "Metric", "ctrl-metric",
+        info.metrics.map(m => ({
+          value: m,
+          label: DATA.metricLabels[m] || m
+        })),
+        state.metric,
+        val => { state.metric = val; update(); }
+      ));
+    }
+
+    controlsEl.appendChild(renderSwitchGroup(
+      "View", "ctrl-view",
+      VIEW_OPTIONS,
+      state.view,
+      val => { state.view = val; update(); }
+    ));
+
+    const fixed = info.paramKeys.filter(k => info.params[k].length === 1);
+    if (fixed.length) {
+      const box = document.createElement("div");
+      box.className = "fixed-params";
+      box.innerHTML = "<strong>Fixed</strong><br>" + fixed
+        .map(k => escHtml(k) + " = " + escHtml(info.params[k][0]))
+        .join("<br>");
+      controlsEl.appendChild(box);
+    }
+  }
+
+  function filteredRecords(info) {
+    return info.records.filter(r => {
+      for (const k of info.paramKeys) {
+        if (k === state.xParam) continue;
+        if (String(r.params[k]) !== String(state.selected[k])) return false;
+      }
+      return true;
+    });
+  }
+
+  function percentileKeys(summaries) {
+    const keys = new Set();
+    for (const s of summaries) {
+      for (const k of Object.keys(s || {})) {
+        if (/^p\d+(?:\.\d+)?$/.test(k)) keys.add(k);
+      }
+    }
+    return Array.from(keys).sort((a, b) => parseFloat(a.slice(1)) - parseFloat(b.slice(1)));
+  }
+
+  function isLogAxis(vals) {
+    if (vals.length < 2) return false;
+    if (!vals.every(v => typeof v === "number" && v > 0)) return false;
+    const min = Math.min(...vals);
+    const max = Math.max(...vals);
+    return max / min >= 8;
+  }
+
+  function renderChart(info, rows) {
+    const q = state.quantity;
+    const m = state.metric;
+    const xParam = state.xParam;
+    const qLabel = DATA.quantityLabels[q] || q;
+    const qUnit = DATA.quantityUnits[q] || "";
+    const mLabel = DATA.metricLabels[m] || m;
+    const yTitle = qUnit ? `${qLabel} (${qUnit})` : qLabel;
+    const yLog = q === "time_ns";
+
+    const byImpl = new Map();
+    const allX = [];
+    for (const r of rows) {
+      const block = (r.metrics || {})[m] || {};
+      const summary = block[q];
+      if (!summary) continue;
+      const xVal = xParam ? r.params[xParam] : "default";
+      allX.push(xVal);
+      if (!byImpl.has(r.impl)) byImpl.set(r.impl, []);
+      byImpl.get(r.impl).push({ x: xVal, s: summary });
+    }
+
+    const uniqueX = sortValues(Array.from(new Set(allX.map(String))).map(s => {
+      const match = allX.find(v => String(v) === s);
+      return match;
+    }));
+    const xLog = isLogAxis(uniqueX);
+
+    const traces = [];
+    for (const impl of info.impls) {
+      const pts = byImpl.get(impl);
+      if (!pts || !pts.length) continue;
+      pts.sort((a, b) => {
+        if (typeof a.x === "number" && typeof b.x === "number") return a.x - b.x;
+        return String(a.x).localeCompare(String(b.x));
+      });
+      const color = info.colorMap[impl];
+      const xs = pts.map(p => p.x);
+
+      if (state.view === "mean_std") {
+        const means = pts.map(p => p.s.mean);
+        const upper = pts.map(p => p.s.std || 0);
+        const lower = pts.map((p, i) => {
+          const std = p.s.std || 0;
+          const mean = means[i];
+          if (mean === null || mean === undefined) return 0;
+          const maxLower = yLog ? mean * (1 - 1e-6) : mean;
+          return Math.max(0, Math.min(std, maxLower));
+        });
+        traces.push({
+          type: "scatter",
+          mode: "lines+markers",
+          name: impl,
+          x: xs,
+          y: means,
+          line: { color, width: 2 },
+          marker: { color, size: 6 },
+          error_y: {
+            type: "data",
+            symmetric: false,
+            array: upper,
+            arrayminus: lower,
+            color,
+            thickness: 1.5,
+            width: 4
+          },
+          hovertemplate: `${impl} mean: %{y:.4g}<extra></extra>`
+        });
+      } else {
+        const pkeys = percentileKeys(pts.map(p => p.s));
+        const wx = [], wy = [];
+        for (const p of pts) {
+          const lo = p.s.min !== undefined ? p.s.min : (pkeys.length ? p.s[pkeys[0]] : null);
+          const hi = p.s.max !== undefined ? p.s.max : (pkeys.length ? p.s[pkeys[pkeys.length - 1]] : null);
+          if (lo !== null && lo !== undefined && hi !== null && hi !== undefined) {
+            wx.push(p.x, p.x, null);
+            wy.push(lo, hi, null);
+          }
+        }
+        if (wx.length) {
+          traces.push({
+            type: "scatter",
+            mode: "lines",
+            x: wx,
+            y: wy,
+            line: { color, width: 1.3 },
+            opacity: 0.65,
+            hoverinfo: "skip",
+            showlegend: false
+          });
+        }
+        for (const pk of pkeys) {
+          const level = parseFloat(pk.slice(1));
+          if (Math.abs(level - 50) < 1e-9) continue;
+          const tx = [], ty = [];
+          for (const p of pts) {
+            if (p.s[pk] !== null && p.s[pk] !== undefined) {
+              tx.push(p.x);
+              ty.push(p.s[pk]);
+            }
+          }
+          if (tx.length) {
+            traces.push({
+              type: "scatter",
+              mode: "markers",
+              x: tx,
+              y: ty,
+              marker: { symbol: "line-ew", size: 11, color, line: { width: 1.5, color } },
+              opacity: 0.85,
+              hovertemplate: `${impl} ${pk}: %{y:.4g}<extra></extra>`,
+              showlegend: false
+            });
+          }
+        }
+        traces.push({
+          type: "scatter",
+          mode: "lines+markers",
+          name: impl,
+          x: xs,
+          y: pts.map(p => p.s.median),
+          line: { color, width: 2 },
+          marker: { color, size: 6 },
+          hovertemplate: `${impl} median: %{y:.4g}<extra></extra>`
+        });
+      }
+    }
+
+    const shapes = [];
+    const annotations = [];
+    if (xParam && SIZE_PARAMS.has(xParam) && DATA.caches.length) {
+      const seen = new Set();
+      for (const c of DATA.caches) {
+        if ((c.type === "Data" || c.type === "Unified") && !seen.has(c.level)) {
+          seen.add(c.level);
+          shapes.push({
+            type: "line",
+            x0: c.size, x1: c.size, y0: 0, y1: 1, yref: "paper",
+            line: { color: "#444", width: 1.3, dash: "dash" }
+          });
+          annotations.push({
+            x: xLog ? Math.log10(c.size) : c.size,
+            y: 1, yref: "paper", yanchor: "top", xanchor: "left",
+            text: `<b>L${c.level} (${fmtBytes(c.size)})</b>`,
+            showarrow: false,
+            bgcolor: "rgba(255,255,255,0.92)",
+            bordercolor: "#444", borderwidth: 1, borderpad: 3,
+            font: { size: 11, color: "#111" }
+          });
+        }
+      }
+    }
+
+    const sliceParts = info.paramKeys
+      .filter(k => k !== xParam)
+      .map(k => `${k}=${state.selected[k]}`);
+    const titleSuffix = sliceParts.length ? ` (${sliceParts.join(", ")})` : "";
+    const viewLabel = state.view === "mean_std" ? "mean ± std" : "median + percentiles";
+    const layout = {
+      title: `${state.workload}: ${qLabel} vs ${xParam || "point"}${titleSuffix} — ${viewLabel} [${mLabel}]`,
+      xaxis: { title: xParam || "Point", type: xLog ? "log" : "linear" },
+      yaxis: { title: yTitle, type: yLog ? "log" : "linear" },
+      template: "plotly_white",
+      margin: { l: 70, r: 30, t: 60, b: 60 },
+      shapes,
+      annotations
+    };
+
+    if (window.Plotly) {
+      window.Plotly.react(chartEl, traces, layout, { responsive: true });
+    } else {
+      chartEl.innerHTML = '<p class="muted" style="padding:16px">Plotly failed to load from CDN.</p>';
+    }
+    metaEl.textContent = sliceParts.length
+      ? `Slice: ${state.workload} · ${sliceParts.join(" · ")} · ${rows.length} points`
+      : `Slice: ${state.workload} · ${rows.length} points`;
+  }
+
+  function renderTable(info, rows) {
+    const q = state.quantity;
+    const m = state.metric;
+    const xParam = state.xParam;
+    const items = [];
+    for (const r of rows) {
+      const block = (r.metrics || {})[m] || {};
+      const s = block[q];
+      if (!s) continue;
+      items.push({ r, block, s });
+    }
+    items.sort((a, b) => {
+      const ci = a.r.impl.localeCompare(b.r.impl);
+      if (ci !== 0) return ci;
+      const ax = xParam ? a.r.params[xParam] : "";
+      const bx = xParam ? b.r.params[xParam] : "";
+      if (typeof ax === "number" && typeof bx === "number") return ax - bx;
+      return String(ax).localeCompare(String(bx));
+    });
+    if (!items.length) {
+      tableEl.innerHTML = '<p class="muted">No matching rows.</p>';
+      return;
+    }
+    const pkeys = percentileKeys(items.map(it => it.s));
+    const headers = ["Impl", xParam || "Point", "Bytes", "n", "mean", "std", "median", "min", "max", "cv", "CI95", ...pkeys];
+    if (q === "time_ns") headers.push("σ within", "σ between");
+
+    const bodyRows = items.map(({ r, block, s }) => {
+      const ci = s.ci95_mean;
+      const cells = [
+        r.impl,
+        xParam ? r.params[xParam] : "—",
+        r.bytes,
+        s.n,
+        s.mean,
+        s.std,
+        s.median,
+        s.min,
+        s.max,
+        s.cv,
+        ci ? `${fmtNum(ci[0])} … ${fmtNum(ci[1])}` : "—",
+        ...pkeys.map(k => s[k])
+      ];
+      if (q === "time_ns") cells.push(block.sigma_within_ns, block.sigma_between_ns);
+      return "<tr>" + cells.map(c => `<td>${escHtml(fmtNum(c))}</td>`).join("") + "</tr>";
+    }).join("");
+
+    const unit = DATA.quantityUnits[q] || "";
+    tableEl.innerHTML =
+      `<p class="muted">${unit ? "Values in " + escHtml(unit) + ". " : ""}${items.length} rows.</p>` +
+      `<div class="table-wrap"><table class="data"><thead><tr>` +
+      headers.map(h => `<th>${escHtml(h)}</th>`).join("") +
+      `</tr></thead><tbody>${bodyRows}</tbody></table></div>`;
+  }
+
+  function update() {
+    const info = workloadInfo(state.workload);
+    ensureValidState(info);
+    renderControls(info);
+    const rows = filteredRecords(info);
+    renderChart(info, rows);
+    renderTable(info, rows);
+  }
+
+  update();
+})();
 """
 
 
-def build_report(stats: dict, meta: dict | None, plots: list[Plot],
-                 skipped: list[Path], output: Path, title: str,
-                 link: bool, stats_path: Path | None = None,
-                 meta_path: Path | None = None,
-                 plots_dir: Path | None = None) -> None:
+def build_report(stats: dict, meta: dict | None, output: Path, title: str,
+                 stats_path: Path | None = None,
+                 meta_path: Path | None = None) -> None:
     generated = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    plot_sections = []
-    for index, plot in enumerate(plots, 1):
-        table, count = render_plot_table(stats, plot)
-        plot_sections.append(f"""
-<article id="plot-{index}">
-  <h2>{esc(plot.title)}</h2>
-  <p class="muted">{esc(plot.path.name)}</p>
-  {embed_plot(plot, output, link)}
-  <h3>Data table ({count} rows)</h3>
-  {table}
-</article>""")
-
-    skipped_note = ""
-    if skipped:
-        skipped_note = (
-                '<p class="muted">Skipped non-plot HTML files: '
-                + esc(", ".join(p.name for p in skipped)) + "</p>")
-    plots_section = "\n".join(plot_sections) or (
-        '<p class="muted">No matching Plotly HTML files were found in the '
-        "plots directory.</p>")
-
+    payload = build_viewer_payload(stats)
     sources = {
         "stats.json": str(stats_path) if stats_path else stats.get("experiment"),
         "meta.json": str(meta_path) if meta_path else "not supplied",
-        "plots directory": str(plots_dir or output.parent),
         "generated_at": generated,
     }
     document = f"""<!doctype html>
@@ -793,6 +1162,7 @@ def build_report(stats: dict, meta: dict | None, plots: list[Plot],
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(title)}</title>
 <style>{CSS}</style>
+<script src="{PLOTLY_CDN_URL}"></script>
 </head>
 <body>
 <header>
@@ -800,11 +1170,11 @@ def build_report(stats: dict, meta: dict | None, plots: list[Plot],
   <p class="muted">Generated {esc(generated)} from {esc(stats.get('experiment') or 'benchmark')} statistics.</p>
   <nav>
     <a href="#overview">Overview</a>
-    <a href="#system">System</a>
-    <a href="#scenarios">Scenarios</a>
+    <a href="#plots">Interactive Explorer</a>
     <a href="#comparisons">Comparisons</a>
+    <a href="#workloads">Workloads</a>
+    <a href="#system">System</a>
     <a href="#warnings">Warnings</a>
-    <a href="#plots">Plots and tables</a>
   </nav>
 </header>
 
@@ -813,14 +1183,17 @@ def build_report(stats: dict, meta: dict | None, plots: list[Plot],
   {kv_table(sources)}
 </section>
 
-<section id="system">
-  <h2>System and environment</h2>
-  {system_section(meta, stats)}
-</section>
-
-<section id="scenarios">
-  <h2>Scenarios and measurements</h2>
-  {scenario_section(stats)}
+<section id="plots">
+  <h2>Interactive explorer</h2>
+  <div class="viewer">
+    <aside class="controls" id="viewer-controls" aria-label="Plot controls"></aside>
+    <div class="viewer-main">
+      <div id="plotly-chart"></div>
+      <p class="chart-meta" id="chart-meta"></p>
+    </div>
+  </div>
+  <h3>Data table</h3>
+  <div id="plot-table"></div>
 </section>
 
 <section id="comparisons">
@@ -828,16 +1201,23 @@ def build_report(stats: dict, meta: dict | None, plots: list[Plot],
   {paired_comparisons_section(stats)}
 </section>
 
+<section id="workloads">
+  <h2>Workloads and measurements</h2>
+  {workloads_section(stats)}
+</section>
+
+<section id="system">
+  <h2>System and environment</h2>
+  {system_section(meta, stats)}
+</section>
+
 <section id="warnings">
   <h2>Warnings and gaps</h2>
   {warnings_section(stats)}
 </section>
 
-<section id="plots">
-  <h2>Plots and data tables</h2>
-  {skipped_note}
-  {plots_section}
-</section>
+<script type="application/json" id="report-data">{json_for_script_tag(payload)}</script>
+<script>{VIEWER_JS}</script>
 </body>
 </html>
 """
@@ -848,22 +1228,15 @@ def build_report(stats: dict, meta: dict | None, plots: list[Plot],
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stats", help="path to stats.json")
-    parser.add_argument("plots", help="directory with Plotly HTML files")
     parser.add_argument("--meta", help="path to meta.json")
     parser.add_argument("-o", "--output",
-                        help="output HTML (default: <plots>/<name>_report.html)")
+                        help="output HTML (default: <stats_dir>/<name>_report.html)")
     parser.add_argument("--title", help="report title")
-    parser.add_argument("--link-plots", action="store_true",
-                        help="link plots instead of embedding them")
     args = parser.parse_args(argv)
 
     stats_path = Path(args.stats)
-    plots_dir = Path(args.plots)
     if not stats_path.exists():
         print(f"stats not found: {stats_path}", file=sys.stderr)
-        return 2
-    if not plots_dir.is_dir():
-        print(f"plots directory not found: {plots_dir}", file=sys.stderr)
         return 2
 
     stats = read_json(stats_path)
@@ -874,7 +1247,7 @@ def main(argv=None) -> int:
     name = stats.get("experiment") or stats_path.parent.name
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name)).strip("_")
     output = Path(args.output) if args.output else (
-            plots_dir / f"{safe_name or 'report'}_report.html")
+        stats_path.parent / f"{safe_name or 'report'}_report.html")
     meta = None
     meta_path = Path(args.meta) if args.meta else None
     if meta_path:
@@ -883,14 +1256,14 @@ def main(argv=None) -> int:
         else:
             print(f"warning: meta not found: {meta_path}", file=sys.stderr)
 
-    plots, skipped = discover_plots(plots_dir, output)
     title = args.title or f"{name} benchmark report"
-    build_report(stats, meta, plots, skipped, output, title, args.link_plots,
-                 stats_path=stats_path, meta_path=meta_path,
-                 plots_dir=plots_dir)
+    try:
+        build_report(stats, meta, output, title,
+                     stats_path=stats_path, meta_path=meta_path)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     print(f"[ok] report: {output}")
-    print(f"     plots: {len(plots)} embedded"
-          if not args.link_plots else f"     plots: {len(plots)} linked")
     return 0
 
 

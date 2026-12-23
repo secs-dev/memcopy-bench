@@ -11,14 +11,22 @@ architecture-specific assumptions.
   Libraries do not depend on benchmarking or reporting infrastructure.
   `lib/test/` is reserved for shared test-only support; component unit tests
   remain colocated with their implementations.
-- `benchmarks/` — Google Benchmark executables. `memory/` holds operation
-  microbenchmarks; `scenarios/` holds complete workflow benchmarks.
-- `scenarios/` — JSON scenario configs consumed by `tools/run_experiment.py`.
+- `harness/` — shared Google Benchmark registration helpers (`register.hpp`)
+  and `BENCHMARK_MAIN()` (`main.cpp`).
+- `workloads/` — benchmark workload definitions (`packet_copy/`, `memset/`),
+  each with `workload.hpp`, `registry.hpp`, and a `workload.json` descriptor
+  used by `tools/gen_experiment.py`.
+- `experiments/` — generated experiment binaries under
+  `experiments/generated/<stem>/` (gitignored, created by
+  `tools/gen_experiment.py`), plus one hand-written example (`memset_quick.cpp`).
+- `scenarios/` — JSON experiment configs consumed by `tools/gen_experiment.py`
+  and `tools/run_experiment.py`.
 - `plot/` — Plotly chart generation script (`plot.py`).
-- `tools/` — experiment automation and analysis utilities.
-- `results/` — raw benchmark output and experiment metadata (kept separate
-  from analysis).
-- `reports/` — research findings and comparative analysis.
+- `tools/` — experiment generation, execution, statistics, and reporting
+  utilities.
+- `results/` — raw benchmark output, experiment metadata, statistics, and
+  per-run HTML reports.
+- `reports/` — research findings and standalone charts/analysis.
 
 ## Prerequisites
 
@@ -44,6 +52,9 @@ reload the database automatically.
 ```bash
 bazel build //...
 bazel test //...
+
+# Fast non-benchmark build profile for quick compile/test iteration:
+bazel build --config=fast //...
 ```
 
 Run the same C++ lint check used by CI (requires `clang-tidy` on `PATH`):
@@ -68,31 +79,35 @@ bazel test //lib/memory:memcpy_test
 
 ## Run a benchmark
 
+Generate and build a minimal binary containing only the implementations and
+parameters listed in a scenario JSON config:
+
 ```bash
-bazel run //benchmarks/memory:memcpy_benchmark
+python3 tools/gen_experiment.py scenarios/violet_quick_scenario.json --build
+# or
+just experiment-gen scenarios/violet_quick_scenario.json
 
-# Google Benchmark options follow `--`.
-# Note: bazel run executes from a sandbox working directory, so use an absolute path for --benchmark_out:
-bazel run //benchmarks/memory:memcpy_benchmark -- \
-  --benchmark_filter='BM_Memcpy/4096' \
-  --benchmark_format=json \
-  --benchmark_out="$PWD/results/memcpy-4096.json"
-
-# Alternatively, run the built binary directly:
-./bazel-bin/benchmarks/memory/memcpy_benchmark \
-  --benchmark_filter='BM_Memcpy/4096' \
+# Run the generated binary directly (Google Benchmark options work as usual):
+./bazel-bin/experiments/generated/violet_quick_scenario/bench \
+  --benchmark_filter='BM_PacketScenario/Memcpy/h8/a0/p4096/pad0' \
   --benchmark_format=json \
   --benchmark_out=results/memcpy-4096.json
 
-# You also can specify packet scenario benchmark SEED using env variable
-MEMCOPY_BENCH_SEED=228337 bazel run //benchmarks/scenarios:packet_scenario_benchmark
-# or
-just bench-scenario 228337
+# Specify packet scenario benchmark seed using an environment variable:
+MEMCOPY_BENCH_SEED=228337 ./bazel-bin/experiments/generated/violet_quick_scenario/bench
 ```
 
-Store the matching experiment metadata (scenario, algorithm, input size,
-compiler configuration, CPU information, and source revision) alongside raw
-output in `results/`. Use `reports/` for the derived analysis.
+To see how to wire a benchmark binary by hand (the same pattern
+`tools/gen_experiment.py` emits), see `experiments/memset_quick.cpp`:
+
+```bash
+bazel run //experiments:memset_quick
+# or build only:
+just experiment-build memset_quick
+```
+
+Store matching experiment metadata alongside raw output in `results/`. Use
+`reports/` for derived analysis.
 
 ## Multi-run experiments and statistics
 
@@ -111,13 +126,18 @@ source .venv/bin/activate
 pip install -r tools/requirements.txt
 ```
 
-Run an experiment and open the generated charts:
+Run an experiment and generate its statistics, charts, and report:
 
 ```bash
-python3 tools/run_experiment.py scenarios/stability_scenario.json
+python3 tools/run_experiment.py scenarios/stability_scenario.json --build
 # or
 just experiment scenarios/stability_scenario.json
 ```
+
+Passing `--build` invokes `tools/gen_experiment.py` to generate and build a
+minimal binary for the config's `workload`, `impls`, and `params`. Without
+`--build`, `run_experiment.py` requires an explicit `binary` path in the JSON
+config.
 
 An experiment runs `runs` measured rounds plus an optional number of
 discarded `warmup_runs`. Each launch performs `repetitions` in-process Google
@@ -155,18 +175,22 @@ listed under `discarded`.
 Plots are generated from `stats.json`: each series is a median line with a
 mean ± standard-deviation band and whiskers for every configured percentile,
 separately for CPU time and real time. Raw single-run JSON files are still
-accepted by `plot/plot.py` and keep the original chart names. The
-`tools/build_report.py` tool additionally combines the plots, statistics, and
-system metadata into one HTML page (`reports/<name>_report.html`).
+accepted by `plot/plot.py` and keep the original chart names.
+`tools/build_report.py` combines the statistics and system metadata into a
+self-contained interactive HTML report at
+`results/<name>/<UTC timestamp>/report.html`.
 
 ## Development workflow
 
 1. Add an algorithm or explicit frame-processing scenario under `lib/`.
 2. Add colocated functional tests and run `bazel test`.
-3. Add or extend the corresponding executable under `benchmarks/`.
-4. Run controlled experiments and record raw measurements plus metadata in
-   `results/`.
-5. Analyze results in `reports/`.
+3. Add or extend a workload under `workloads/` (`workload.hpp`, `registry.hpp`,
+   `workload.json`), a target under `experiments/`, or a config under
+   `scenarios/`.
+4. Run controlled experiments with `just experiment <config>` (or
+   `tools/run_experiment.py <config> --build`).
+5. Analyze results in `results/<name>/<UTC timestamp>/report.html` and
+   `reports/`.
 
 A scenario describes *what* happens to a frame; algorithms describe *how* an
 individual operation is performed. Keep those concerns separate so algorithms

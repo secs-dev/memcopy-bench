@@ -1,13 +1,17 @@
-load("@rules_cc//cc:defs.bzl", "cc_binary")
+load("@rules_cc//cc:defs.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
-cc_binary(
-    name = "packet_scenario_benchmark",
-    srcs = ["packet_scenario_benchmark.cpp"],
+cc_library(
+    name = "packet_copy",
+    srcs = ["workload.cpp"],
+    hdrs = [
+        "registry.hpp",
+        "workload.hpp",
+    ],
     deps = [
+        "//harness",
         "//lib/buffers:abstract",
-        "//lib/memory:align",
         "//lib/memory/copy:copy",
         "//lib/scenarios:scenarios",
         "@google_benchmark//:benchmark",

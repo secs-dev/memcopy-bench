@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Experiment orchestrator for packet_scenario_benchmark.
+"""Experiment orchestrator for Google Benchmark workloads.
 
 Reads an experiment description (JSON), validates it against the benchmark
 binary, prepares the environment, runs the benchmark one or more times, and
@@ -44,11 +44,11 @@ import bench_stats
 
 DEFAULT_CONFIG = {
     "name": None,                # required
-    "binary": "bazel-bin/benchmarks/scenarios/packet_scenario_benchmark",
-    "scenarios": [],             # names as registered in C++
-    "header_sizes": [16],
-    "payload_sizes": [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384,
-                      32768],
+    "binary": None,              # set automatically with --build, or provide path
+    "workload": None,            # e.g. "PacketScenario", "Memset"
+    "impls": None,               # e.g. ["Memcpy", "VioletCopy"]
+    "params": None,              # e.g. {"header": [8], "payload": [64, 4096]}
+    "filter": None,              # optional raw Google Benchmark regex override
     "min_time": "1s",
     "env": {
         "taskset_cpus": [],      # empty = no affinity
@@ -83,7 +83,7 @@ def load_config(path):
 
 
 def apply_overrides(cfg, args):
-    for key in ("runs", "warmup_runs", "repetitions", "cooldown_s",
+    for key in ("binary", "runs", "warmup_runs", "repetitions", "cooldown_s",
                 "isolation", "seed", "timeout_s"):
         value = getattr(args, key, None)
         if value is not None:
@@ -95,12 +95,37 @@ def validate_config(cfg):
     errors = []
     if not cfg.get("name"):
         errors.append("'name' is required")
-    if not cfg.get("scenarios"):
-        errors.append("'scenarios' must be a non-empty list")
-    if not cfg.get("header_sizes"):
-        errors.append("'header_sizes' must be a non-empty list")
-    if not cfg.get("payload_sizes"):
-        errors.append("'payload_sizes' must be a non-empty list")
+    filt = cfg.get("filter")
+    has_selector = any(cfg.get(k) is not None for k in ("workload", "impls", "params"))
+    if filt is not None:
+        if not isinstance(filt, str) or not filt:
+            errors.append("'filter' must be a non-empty regex string")
+        else:
+            try:
+                re.compile(filt)
+            except re.error as exc:
+                errors.append(f"'filter' is not a valid regex: {exc}")
+    elif not has_selector:
+        errors.append(
+            "specify 'workload'/'impls'/'params' or a raw 'filter' regex")
+    else:
+        if cfg.get("workload") is not None and (
+                not isinstance(cfg["workload"], str) or not cfg["workload"]):
+            errors.append("'workload' must be a non-empty string")
+        if cfg.get("impls") is not None:
+            impls = cfg["impls"]
+            if (not isinstance(impls, list) or not impls or
+                    not all(isinstance(x, str) and x for x in impls)):
+                errors.append("'impls' must be a non-empty list of strings")
+        if cfg.get("params") is not None:
+            params = cfg["params"]
+            if not isinstance(params, dict):
+                errors.append("'params' must be an object mapping key to list")
+            else:
+                for key, vals in params.items():
+                    if not isinstance(vals, list) or not vals:
+                        errors.append(
+                            f"'params.{key}' must be a non-empty list")
     if cfg["isolation"] not in ("batch", "per-benchmark"):
         errors.append("'isolation' must be 'batch' or 'per-benchmark'")
     if int(cfg["runs"]) < 1:
@@ -144,72 +169,48 @@ def list_registered_benchmarks(binary):
         [binary, "--benchmark_list_tests"],
         check=True, capture_output=True, text=True,
     ).stdout
-    available = {}
-    for line in out.splitlines():
-        name = line.strip()
-        if (parsed := parse_benchmark_name(name)):
-            available.setdefault(parsed, []).append(name)
-    return available
+    return [line.strip() for line in out.splitlines() if line.strip()]
 
 
-def check_requested_coverage(available, cfg):
-    missing = []
-    for scenario in cfg["scenarios"]:
-        for h in cfg["header_sizes"]:
-            for p in cfg["payload_sizes"]:
-                if (scenario, h, p) not in available:
-                    missing.append((scenario, h, p))
-    return missing
-
-
-def _matches_align_pad(name, aligns, paddings):
-    m = bench_stats.NAME_RE.match(name)
-    if not m:
+def _matches_selector(name, cfg):
+    parsed = bench_stats.parse_benchmark_tags(name)
+    if parsed is None:
         return False
-    align = int(m.group(3)) if m.group(3) is not None else None
-    padding = int(m.group(5)) if m.group(5) is not None else None
-    if aligns is not None and align not in aligns:
+    workload = cfg.get("workload")
+    if workload is not None and parsed["workload"] != workload:
         return False
-    if paddings is not None and padding not in paddings:
+    impls = cfg.get("impls")
+    if impls is not None and parsed["impl"] not in impls:
         return False
+    params = cfg.get("params")
+    if params is not None:
+        tags = parsed["tags"]
+        for key, allowed in params.items():
+            allowed_str = {str(v) for v in allowed}
+            if tags.get(key) not in allowed_str:
+                return False
     return True
 
 
 def enumerate_benchmarks(cfg, available):
-    aligns = set(cfg["aligns"]) if "aligns" in cfg else None
-    paddings = set(cfg["paddings"]) if "paddings" in cfg else None
-    names = []
-    for scenario in cfg["scenarios"]:
-        for h in cfg["header_sizes"]:
-            for p in cfg["payload_sizes"]:
-                key = (scenario, h, p)
-                if key not in available:
-                    continue
-                if isinstance(available, dict):
-                    names.extend(
-                        n for n in available[key]
-                        if _matches_align_pad(n, aligns, paddings)
-                    )
-                else:
-                    names.append(f"BM_PacketScenario/{scenario}/h{h}/p{p}")
-    return names
+    if cfg.get("filter") is not None:
+        pattern = re.compile(cfg["filter"])
+        return [name for name in available if pattern.search(name)]
+    return [name for name in available if _matches_selector(name, cfg)]
 
 
-def build_filter(cfg):
-    scen = "|".join(re.escape(s) for s in cfg["scenarios"])
-    hs = "|".join(str(h) for h in cfg["header_sizes"])
-    ps = "|".join(str(p) for p in cfg["payload_sizes"])
-    aligns = cfg.get("aligns")
-    paddings = cfg.get("paddings")
-    a_part = (
-        rf"/a({'|'.join(str(a) for a in aligns)})"
-        if aligns else r"(?:/a\d+)?"
-    )
-    pad_part = (
-        rf"/pad({'|'.join(str(x) for x in paddings)})"
-        if paddings else r"(?:/pad\d+)?"
-    )
-    return rf"^BM_PacketScenario/({scen})/h({hs}){a_part}/p({ps}){pad_part}$"
+def check_requested_coverage(available, cfg):
+    if not enumerate_benchmarks(cfg, available):
+        return [cfg.get("filter") or f"{cfg.get('workload')}/{cfg.get('impls')}"]
+    return []
+
+
+def build_filter(cfg, matched_names=None):
+    if cfg.get("filter") is not None:
+        return cfg["filter"]
+    if not matched_names:
+        return None
+    return "^(" + "|".join(re.escape(n) for n in matched_names) + ")$"
 
 
 def parse_cpu_list(text):
@@ -1294,6 +1295,9 @@ def build_arg_parser():
     p.add_argument("--seed", type=int, help="override shuffle seed")
     p.add_argument("--timeout", dest="timeout_s", type=float,
                    help="override per-launch timeout in seconds")
+    p.add_argument("--binary", help="override benchmark executable path")
+    p.add_argument("--build", action="store_true",
+                   help="generate and build only the functions listed in config JSON")
     return p
 
 
@@ -1308,6 +1312,14 @@ def main(argv):
             print(f"  - {e}", file=sys.stderr)
         return 2
 
+    if args.build and not args.stats_only:
+        import gen_experiment
+        try:
+            cfg["binary"] = gen_experiment.generate_and_build(args.config)
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            print(f"Build failed: {exc}", file=sys.stderr)
+            return 2
+
     binary = None
     available = set()
     names = []
@@ -1316,30 +1328,26 @@ def main(argv):
 
     # --stats-only must work offline: no binary lookup, no coverage checks.
     if not args.stats_only:
+        if not cfg.get("binary"):
+            print("No binary specified. Pass --build to generate and build "
+                  "from config, or set 'binary'.", file=sys.stderr)
+            return 2
         binary = resolve_binary(cfg["binary"])
         if binary is None:
             print(f"Binary not found: {cfg['binary']}", file=sys.stderr)
-            print("Build first: "
-                  "bazel build //benchmarks/scenarios:packet_scenario_benchmark",
+            print("Pass --build to generate and build it, or run bazel build.",
                   file=sys.stderr)
             return 2
 
         available = list_registered_benchmarks(binary)
         missing = check_requested_coverage(available, cfg)
         if missing:
-            print(f"{len(missing)} requested (scenario, H, P) not registered:",
-                  file=sys.stderr)
-            for s, h, p in missing[:10]:
-                print(f"  - {s} h{h} p{p}", file=sys.stderr)
-            if len(missing) > 10:
-                print(f"  ... and {len(missing) - 10} more", file=sys.stderr)
-            print("Hint: extend the whitelist in "
-                  "packet_scenario_benchmark.cpp and rebuild. On hosts "
-                  "without AVX2, ComposedPrefetch is intentionally not "
-                  "registered.", file=sys.stderr)
+            print(f"Selector matched no registered benchmarks in {binary}: "
+                  f"{missing[0]!r}", file=sys.stderr)
             return 2
 
         names = enumerate_benchmarks(cfg, available)
+        filter_re = build_filter(cfg, names)
 
     if args.dry_run:
         print_plan(cfg, names, rounds)
@@ -1451,7 +1459,7 @@ def main(argv):
             report_path = run_dir / "report.html"
             report_cmd = [
                 sys.executable, str(report_script),
-                str(stats_path), str(run_plots_dir),
+                str(stats_path),
                 "--output", str(report_path),
             ]
             if meta_path.exists():

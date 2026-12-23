@@ -1,0 +1,14 @@
+{
+  "name": "PacketScenario",
+  "bazel_target": "//workloads/packet_copy",
+  "header": "workloads/packet_copy/workload.hpp",
+  "registry": "workloads/packet_copy/registry.hpp",
+  "namespace": "violet_bench::workloads::packet_copy",
+  "params": ["header", "payload", "align", "padding"],
+  "defaults": {
+    "header": [8, 16, 32, 64, 128],
+    "payload": [64, 128, 512, 1500, 4096, 9000, 262144],
+    "align": [0, 16, 32, 64],
+    "padding": [0, 64, 4096, 4160]
+  }
+}

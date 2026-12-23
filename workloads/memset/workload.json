@@ -1,0 +1,8 @@
+{
+  "name": "Memset",
+  "bazel_target": "//workloads/memset",
+  "header": "workloads/memset/workload.hpp",
+  "registry": "workloads/memset/registry.hpp",
+  "namespace": "violet_bench::workloads::memset",
+  "params": ["size", "align", "padding", "value"]
+}

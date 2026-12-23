@@ -5,11 +5,13 @@ records every measurement, and computes descriptive statistics. The statistics
 live in `tools/bench_stats.py` so they can be unit-tested without a benchmark
 binary or a specific platform.
 
+- `gen_experiment.py` — generates a minimal Bazel target under `experiments/generated/<stem>/` from a scenario JSON and `workloads/<dir>/workload.json`
 - `run_experiment.py` — orchestrator (config, environment, launches, artifacts)
 - `bench_stats.py` — statistics and `stats.json` / `stats.csv` writers
-- `build_report.py` — combines `stats.json`, `meta.json` and plots into one HTML
+- `build_report.py` — combines `stats.json` and `meta.json` into a self-contained interactive HTML report
 - `tests/test_bench_stats.py` — unit tests for the statistics layer
 - `tests/test_build_report.py` — unit tests for the report assembler
+- `tests/test_environment.py` — unit tests for environment topology and niceness
 - `requirements.txt` — Python dependencies (numpy, scipy, plotly)
 
 ## Install dependencies
@@ -34,24 +36,25 @@ Multi-run with statistics and plots:
 .venv/bin/python tools/run_experiment.py scenarios/stability_scenario.json
 ```
 
-This also writes `reports/<name>_report.html`: a single page with system
-characteristics, scenarios, all charts and data tables. See
+This also writes `results/<name>/<UTC timestamp>/report.html`: a single
+self-contained interactive page with system characteristics, workload/parameters,
+charts, paired comparisons, and data tables. See
 [Combined HTML report](#combined-html-report) for details.
 
-The same through `just`:
+The same through `just` (passes `--build` to generate a minimal binary):
 
 ```bash
-just experiment scenarios/stability_scenario.json
-just stats scenarios/stability_scenario.json   # recompute, do not measure
-just stats-test                                 # unit tests for bench_stats
+just experiment-gen scenarios/stability_scenario.json  # generate & build only
+just experiment scenarios/stability_scenario.json      # generate, build & run
+just stats scenarios/stability_scenario.json           # recompute, do not measure
+just stats-test                                        # unit tests for tools/tests
 ```
 
 ### Compile-time payload sweep
 
-`scenarios/payload_sweep_scenario.json` covers every benchmark that
-`packet_scenario_benchmark` registers at compile time: all 11 scenarios, both
-header sizes (`h8`, `h16`) and all payload sizes available in the binary —
-powers of two from 64 B to 32 KiB (2^15), i.e. 220 benchmarks.
+`scenarios/payload_sweep_scenario.json` covers all 11 packet copy
+implementations across both header sizes (`h8`, `h16`) and the configured
+payload sizes. Pass `--build` to generate and compile the exact binary.
 
 ```bash
 .venv/bin/python tools/run_experiment.py scenarios/payload_sweep_scenario.json --dry-run
@@ -199,10 +202,11 @@ unknown keys are ignored.
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `name` | string | required | Experiment name; used for directories and legacy file names. |
-| `binary` | string | `bazel-bin/benchmarks/scenarios/packet_scenario_benchmark` | Benchmark executable. `.exe` and `PATH` are tried as fallbacks. |
-| `scenarios` | list of strings | `[]` (required non-empty) | Scenario names registered in C++. |
-| `header_sizes` | list of int | `[16]` (required non-empty) | Header sizes `H` to run. |
-| `payload_sizes` | list of int | `[64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768]` (required non-empty) | Payload sizes `P` to run. |
+| `binary` | string or null | `null` | Benchmark executable. Required unless `--build` is passed (which generates and builds it). |
+| `workload` | string or null | `null` | Workload name (e.g. `"PacketScenario"`, `"Memset"`). Matched against `workloads/<dir>/workload.json` when using `--build`. |
+| `impls` | list of strings or null | `null` | Registered implementation names to select/build (e.g. `["Memcpy", "VioletCopy"]`). |
+| `params` | object or null | `null` | Map of parameter key to non-empty list of values (e.g. `{"header": [8], "payload": [64, 4096]}`). |
+| `filter` | string or null | `null` | Optional raw Google Benchmark regex override (instead of `workload`/`impls`/`params`). |
 | `min_time` | string | `"1s"` | Google Benchmark minimum time **per repetition**. Only `<float>s`, a bare number (seconds), or `<integer>x` are accepted (`20ms` is invalid and rejected). |
 | `runs` | int >= 1 | `1` | Number of measured rounds (process launches). |
 | `warmup_runs` | int >= 0 | `0` | Rounds executed before the measured ones and excluded from statistics. |
@@ -270,6 +274,7 @@ run_experiment.py CONFIG [options]
 
 | Flag | Meaning |
 | --- | --- |
+| `--build` | Generate and build a minimal binary via `tools/gen_experiment.py` for the config's `workload`, `impls`, and `params`. |
 | `--results-dir DIR` | Base directory for run directories (default `results`). |
 | `--reports-dir DIR` | Where `plot.py` writes HTML (default `reports`). |
 | `--run-dir DIR` | Explicit run directory; disables the `latest` pointer. |
@@ -300,8 +305,8 @@ results/<name>/<UTC timestamp>/
   meta.json             # config, environment changes, system info, run summary
   stats.json            # descriptive statistics per benchmark and metric
   stats.csv             # time statistics as a table (throughput lives in stats.json)
+  report.html           # combined interactive report (unless --skip-report)
 results/<name>/latest   # text file with the name of the most recent run
-reports/<name>_report.html  # combined report (unless --skip-report)
 ```
 
 `measurements.jsonl` line:

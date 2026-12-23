@@ -25,6 +25,9 @@ results/*
 /external
 .cache/
 
+# Generated experiment sources
+experiments/generated/
+
 # Python
 __pycache__/
 *.py[cod]

@@ -1,39 +1,35 @@
 {
   "name": "violet-vs-all-full",
-  "scenarios": [
+  "workload": "PacketScenario",
+  "impls": [
     "Memcpy",
     "VioletCopy",
     "ComposedPrefetch",
     "ComposedStream"
   ],
-  "header_sizes": [
-    8,
-    16,
-    32,
-    64,
-    128
-  ],
-  "payload_sizes": [
-    64,
-    128,
-    512,
-    1500,
-    4096,
-    9000,
-    262144
-  ],
-  "aligns": [
-    0,
-    16,
-    32,
-    64
-  ],
-  "paddings": [
-    0,
-    64,
-    4096,
-    4160
-  ],
+  "params": {
+    "header": [
+      8,
+      16,
+      32
+    ],
+    "align": [
+      0,
+      16
+    ],
+    "payload": [
+      64,
+      128,
+      512,
+      1500
+    ],
+    "padding": [
+      0,
+      64,
+      4096,
+      4160
+    ]
+  },
   "min_time": "0.1s",
   "env": {
     "taskset_cpus": [

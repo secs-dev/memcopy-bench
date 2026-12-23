@@ -13,7 +13,12 @@ import run_experiment as rx  # noqa: E402
 
 
 def base_config(**env):
-    cfg = {**rx.DEFAULT_CONFIG, "name": "test", "scenarios": ["Memcpy"]}
+    cfg = {
+        **rx.DEFAULT_CONFIG,
+        "name": "test",
+        "workload": "PacketScenario",
+        "impls": ["Memcpy"],
+    }
     cfg["env"] = {**rx.DEFAULT_CONFIG["env"], **env}
     return cfg
 

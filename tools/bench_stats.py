@@ -111,6 +111,41 @@ def parse_benchmark_name(name):
     return (m.group(1), int(m.group(2)), int(m.group(4))) if m else None
 
 
+def parse_benchmark_tags(name):
+    """Parse generic ``BM_<Workload>/<Impl>/k1=v1/k2=v2/...`` or legacy
+    ``BM_PacketScenario/<impl>/h<H>/a<A>/p<P>/pad<X>`` benchmark names.
+
+    Returns ``{"workload": str, "impl": str, "tags": dict[str, str]}`` or None.
+    """
+    text = (name or "").strip()
+    if not text:
+        return None
+    m = NAME_RE.match(text)
+    if m:
+        tags = {"h": m.group(2), "p": m.group(4)}
+        if m.group(3) is not None:
+            tags["a"] = m.group(3)
+        if m.group(5) is not None:
+            tags["pad"] = m.group(5)
+        return {"workload": "PacketScenario", "impl": m.group(1), "tags": tags}
+
+    parts = text.split("/")
+    if len(parts) < 2 or not parts[0].startswith("BM_"):
+        return None
+    workload = parts[0][3:]
+    if not workload or not parts[1]:
+        return None
+    tags = {}
+    for part in parts[2:]:
+        if "=" not in part:
+            return None
+        key, value = part.split("=", 1)
+        if not key:
+            return None
+        tags[key] = value
+    return {"workload": workload, "impl": parts[1], "tags": tags}
+
+
 def _clean(values):
     out = []
     for value in values:
@@ -388,6 +423,34 @@ def rec_field(rec):
     return "cpu_time_ns"
 
 
+def _coerce_param_value(raw):
+    """Convert numeric tag strings to int/float; leave other strings as-is."""
+    if not isinstance(raw, str):
+        return raw
+    text = raw.strip()
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        value = float(text)
+        return value if math.isfinite(value) else raw
+    except ValueError:
+        return raw
+
+
+def _infer_byte_count(records):
+    """Recover bytes-per-iteration from 'bytes' or Google Benchmark's bytes_per_second."""
+    for rec in records:
+        if rec.get("bytes"):
+            return rec["bytes"]
+        bps = rec.get("bytes_per_second")
+        cpu_ns = rec.get("cpu_time_ns")
+        if bps and cpu_ns and bps > 0 and cpu_ns > 0:
+            return round(float(bps) * float(cpu_ns) * 1e-9)
+    return None
+
+
 def build_stats(observations, cfg, extra_meta=None):
     """Build the complete stats document from normalized observations."""
     scfg = stats_config(cfg.get("stats"))
@@ -395,15 +458,20 @@ def build_stats(observations, cfg, extra_meta=None):
 
     benchmarks = {}
     for name, records in sorted(groups.items()):
+        tags = parse_benchmark_tags(name)
         parsed = parse_benchmark_name(name)
         if parsed:
             scenario, header, payload = parsed
             byte_count = header + payload
         else:
             scenario = header = payload = None
-            byte_count = records[0].get("bytes")
+            byte_count = _infer_byte_count(records)
 
         entry = {
+            "workload": tags["workload"] if tags else None,
+            "impl": tags["impl"] if tags else name,
+            "params": ({k: _coerce_param_value(v) for k, v in tags["tags"].items()}
+                       if tags else {}),
             "scenario": scenario,
             "header": header,
             "payload": payload,

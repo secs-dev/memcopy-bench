@@ -1,0 +1,16 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "harness",
+    hdrs = ["register.hpp"],
+    deps = ["@google_benchmark//:benchmark"],
+)
+
+cc_library(
+    name = "main",
+    srcs = ["main.cpp"],
+    deps = ["@google_benchmark//:benchmark"],
+    alwayslink = 1,
+)
