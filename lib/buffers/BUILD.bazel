@@ -7,12 +7,28 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+cc_library(
+    name = "cold",
+    hdrs = ["cold_buffer.hpp"],
+    visibility = ["//visibility:public"],
+)
+
 cc_test(
     name = "buffers_test",
     size = "small",
     srcs = ["buffers_test.cpp"],
     deps = [
         ":abstract",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
+    name = "cold_buffer_test",
+    size = "small",
+    srcs = ["cold_buffer_test.cpp"],
+    deps = [
+        ":cold",
         "@googletest//:gtest_main",
     ],
 )

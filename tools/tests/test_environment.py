@@ -127,13 +127,14 @@ class NiceTests(unittest.TestCase):
 
     def test_launch_reports_start_failures(self):
         class FailingAdapter(rx.EnvironmentAdapter):
-            def run(self, cmd, cpus, timeout=None, nice=None):
+            def run(self, cmd, cpus, timeout=None, env=None):
                 raise subprocess.SubprocessError("preexec failed")
 
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out.json"
             cfg = base_config(nice=-20)
-            ok, reason = rx.launch(FailingAdapter(), "bench", cfg, out, None)
+            ok, reason, _cache = rx.launch(
+                FailingAdapter(), "bench", cfg, out, None)
             self.assertFalse(ok)
             self.assertIn("failed to start", reason)
 

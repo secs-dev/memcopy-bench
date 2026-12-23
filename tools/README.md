@@ -85,6 +85,7 @@ charts written to the reports directory into one self-contained HTML page:
 
 - system, experiment, run, and environment characteristics;
 - the scenarios, header sizes, payload sizes, and measurement counts;
+- a separate cold-cache section with buffer parameters and cache counters;
 - warnings and failed launches;
 - every chart, embedded in the page;
 - a data table under each chart, including mean, standard deviation, every
@@ -214,6 +215,7 @@ unknown keys are ignored.
 | `timeout_s` | number > 0 | `1800` | Timeout for one process launch. |
 | `on_trial_failure` | `"skip"` or `"abort"` | `"skip"` | Continue with the remaining rounds or abort the experiment. |
 | `env` | object | see below | Platform tuning, see next table. |
+| `cache` | object | see below | Buffer residency and cache counters, see next table. |
 | `stats` | object | see below | Statistics options, see next table. |
 
 Number of observations per benchmark: `runs x repetitions`.
@@ -225,13 +227,47 @@ Number of observations per benchmark: `runs x repetitions`.
 | `taskset_cpus` | list of int | `[]` | `taskset -c` (no affinity when empty) | skipped | `SetProcessAffinityMask` after spawn |
 | `governor` | string or null | `null` | `cpupower frequency-set -g <value>` | skipped | power plan name (`high_performance`, `balanced`, `power_saver`) or a raw GUID via `powercfg` |
 | `no_turbo` | bool or null | `null` | `/sys/.../intel_pstate/no_turbo` | skipped | skipped |
-| `nice` | int or null | `null` | `os.nice` in the child (`-20..19`; negative needs privilege) | `os.nice` in the child | skipped |
+| `nice` | int or null | `null` | `nice -n` on the child (`-20..19`; negative needs privilege) | `nice` command | skipped |
 
 Original values are captured before applying and restored afterwards. Anything
 that cannot be applied is recorded under `skipped` in `meta.json`, never
 silently ignored. On unsupported platforms the run proceeds and reports the
 reason. Niceness only affects the benchmark child process, so there is nothing
 to restore.
+
+### `cache` keys
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `mode` | `"hot"` or `"cold"` | `"hot"` | `"cold"` registers benchmarks with a `/cold` suffix and reads each iteration from a large streaming buffer. |
+| `buffer_bytes` | int > 0 or null | `null` | Explicit cold buffer size. `null` derives it from the last-level cache. |
+| `l3_multiplier` | number > 0 | `4` | Multiplier applied to the detected last-level cache size when `buffer_bytes` is `null`. |
+| `stride_bytes` | int > 0 or null | `null` | Explicit distance between consecutive slots. `null` uses the slot size, rounded up to 64 B. |
+| `perf_stat` | bool | `true` | Collect external `perf stat` cache counters in cold mode. |
+
+Cold mode is a property of the whole run: either every configured benchmark
+uses the cold buffer or none does. The buffer is allocated once per process and
+reused, while each iteration advances the offset by `stride_bytes` and wraps at
+the end. Its size is at least `l3_multiplier x LLC` (24 MiB on a 6 MiB L3) and
+is rounded up to the stride, so it cannot remain resident in the last-level
+cache. The destination buffer stays hot; only the source rotates.
+
+Cold benchmarks keep the usual name and append `/cold`, for example
+`BM_PacketScenario/Memcpy/h16/p64/cold`. `scenarious/cold_cache_scenario.json`
+is a ready-made configuration.
+
+`cache.perf_stat` wraps every benchmark process with external `perf stat` and
+stores JSON counters in `raw/round-<N>/<benchmark>.perf.json`. `perf stat`
+counts are process-wide, so attribution requires one process per benchmark:
+when cold mode is combined with `perf_stat` and `isolation` is `batch`, the
+orchestrator switches to `per-benchmark` for that run and records the change in
+`meta.json`. Repetitions inside one process share a single counter sample.
+
+Counters are best effort. If `perf` is missing, the platform is not Linux, or
+`perf_event_paranoid` denies access (common above 2), the probe is recorded in
+`meta.json` and the run continues without cache counters. A warning is added to
+`stats.json`, and the report shows the cold buffer parameters without a counter
+table. Cache events are not emulated in-process.
 
 ### CPU topology and isolation
 
@@ -297,6 +333,7 @@ results/<name>/<UTC timestamp>/
   raw/                  # raw Google Benchmark JSON
     round-000.json      #   batch isolation
     round-000/<name>.json   # per-benchmark isolation
+    round-000/<name>.perf.json  # perf stat counters (cold + perf_stat)
   meta.json             # config, environment changes, system info, run summary
   stats.json            # descriptive statistics per benchmark and metric
   stats.csv             # time statistics as a table (throughput lives in stats.json)
@@ -343,6 +380,10 @@ workflows keep working. The run directory is still created.
   load average, changed `cpu_scaling_enabled`, `bytes_per_second` inconsistent
   with `bytes/time`, and too few samples for meaningful percentiles.
 - `discarded` lists every sample removed by `trim`, with its metric and reason.
+- Cold benchmarks carry `mode: "cold"`, buffer parameters under `cold`, and
+  external counters under `cache` when available. `cache.counters` holds raw
+  event values, while `cache.derived` holds miss rates and misses per
+  iteration. Rates are computed per process sample and then summarized.
 
 Plot names produced from `stats.json` include the metric:
 `packet_scenario_h8_throughput_cpu.html`, `..._throughput_real.html`, and the

@@ -89,6 +89,26 @@ class BuildReportTest(unittest.TestCase):
         self.assertEqual(method["method"], "BM_CopyAVX2")
         self.assertEqual(method["size"], 256)
 
+    def test_cache_section_lists_buffer_and_counter_rates(self):
+        stats = stats_fixture()
+        stats["config"]["cache"] = {"mode": "cold", "l3_multiplier": 4,
+                                    "perf_stat": True}
+        entry = stats["benchmarks"]["BM_PacketScenario/Memcpy/h8/p64"]
+        entry["mode"] = "cold"
+        entry["cold"] = {"cold_buffer_bytes": 25165824,
+                         "cold_stride_bytes": 128, "cold_slots": 196608}
+        entry["cache"] = {"derived": {
+            "l1d_load_miss_rate": {"median": 0.25},
+            "llc_load_miss_rate": {"median": 0.5},
+            "cache_miss_rate": {"median": 0.125},
+        }}
+        html = br.cache_section(stats)
+        self.assertIn("Cold buffer", html)
+        self.assertIn("25,165,824", html)
+        self.assertIn("Cache counters", html)
+        self.assertIn("25.00%", html)
+        self.assertIn("50.00%", html)
+
     def test_end_to_end_report_embeds_plot_and_table(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

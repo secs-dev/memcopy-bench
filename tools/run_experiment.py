@@ -69,6 +69,19 @@ import bench_stats
 #: * ``stats`` — параметры статистической обработки (см.
 #:   :data:`bench_stats.DEFAULT_STATS`).
 #:
+#: Вложенный словарь ``cache`` задаёт режим работы с кэшем:
+#:
+#: * ``mode`` — ``"hot"`` или ``"cold"``. В холодном режиме регистрируются
+#:   бенчмарки с суффиксом ``/cold``.
+#: * ``buffer_bytes`` — явный размер холодного буфера; ``None`` означает
+#:   вычисление из размера кэша последнего уровня.
+#: * ``l3_multiplier`` — множитель размера кэша последнего уровня при
+#:   автоматическом вычислении ``buffer_bytes``.
+#: * ``stride_bytes`` — явный шаг обхода буфера; ``None`` означает шаг,
+#:   равный размеру слота, округлённому вверх до 64 байт.
+#: * ``perf_stat`` — сбор счётчиков кэша через внешний ``perf stat`` в
+#:   холодном режиме.
+#:
 #: Вложенный словарь ``env`` задаёт параметры окружения:
 #:
 #: * ``taskset_cpus`` — процессорные ядра для привязки; пустой список
@@ -92,6 +105,13 @@ DEFAULT_CONFIG = {
         "governor": None,        # None = leave alone
         "no_turbo": None,        # None = leave alone, bool = apply
         "nice": None,            # None = leave alone, int = -20..19
+    },
+    "cache": {
+        "mode": "hot",           # hot | cold
+        "buffer_bytes": None,    # None = derive from last-level cache
+        "l3_multiplier": 4.0,    # used when buffer_bytes is None
+        "stride_bytes": None,    # None = streaming by slot size
+        "perf_stat": True,       # external perf stat in cold mode
     },
     "runs": 1,                   # measured rounds (process launches)
     "warmup_runs": 2,            # discarded rounds before the measured ones
@@ -138,6 +158,7 @@ def load_config(path):
         user = json.load(f)
     cfg = {**DEFAULT_CONFIG, **user}
     cfg["env"] = {**DEFAULT_CONFIG["env"], **user.get("env", {})}
+    cfg["cache"] = {**DEFAULT_CONFIG["cache"], **user.get("cache", {})}
     cfg["stats"] = {**bench_stats.DEFAULT_STATS, **user.get("stats", {})}
     return cfg
 
@@ -183,6 +204,34 @@ def validate_config(cfg):
                 errors.append(f"env.nice must be in [-20, 19], got {nice_int}")
         except (TypeError, ValueError):
             errors.append(f"env.nice must be an integer, got {nice!r}")
+    cache = cfg.get("cache") or {}
+    if cache.get("mode") not in ("hot", "cold"):
+        errors.append("cache.mode must be 'hot' or 'cold'")
+    buffer_bytes = cache.get("buffer_bytes")
+    if buffer_bytes is not None:
+        try:
+            if int(buffer_bytes) <= 0:
+                errors.append("cache.buffer_bytes must be > 0")
+        except (TypeError, ValueError):
+            errors.append(
+                f"cache.buffer_bytes must be an integer, got {buffer_bytes!r}")
+    try:
+        if float(cache.get("l3_multiplier", 0)) <= 0:
+            errors.append("cache.l3_multiplier must be > 0")
+    except (TypeError, ValueError):
+        errors.append(
+            f"cache.l3_multiplier must be a number, "
+            f"got {cache.get('l3_multiplier')!r}")
+    stride_bytes = cache.get("stride_bytes")
+    if stride_bytes is not None:
+        try:
+            if int(stride_bytes) <= 0:
+                errors.append("cache.stride_bytes must be > 0")
+        except (TypeError, ValueError):
+            errors.append(
+                f"cache.stride_bytes must be an integer, got {stride_bytes!r}")
+    if not isinstance(cache.get("perf_stat"), bool):
+        errors.append("cache.perf_stat must be a boolean")
     if parse_min_time_seconds(cfg["min_time"]) is None and not re.fullmatch(
             r"\s*\d+\s*x\s*", str(cfg["min_time"])):
         errors.append(
@@ -199,10 +248,10 @@ def parse_benchmark_name(name):
     return bench_stats.parse_benchmark_name(name)
 
 
-def list_registered_benchmarks(binary):
+def list_registered_benchmarks(binary, env=None):
     out = subprocess.run(
         [binary, "--benchmark_list_tests"],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True, text=True, env=env,
     ).stdout
     return {
         parsed
@@ -222,20 +271,188 @@ def check_requested_coverage(available, cfg):
 
 
 def enumerate_benchmarks(cfg, available):
+    suffix = "/cold" if cache_mode(cfg) == "cold" else ""
     names = []
     for scenario in cfg["scenarios"]:
         for h in cfg["header_sizes"]:
             for p in cfg["payload_sizes"]:
                 if (scenario, h, p) in available:
-                    names.append(f"BM_PacketScenario/{scenario}/h{h}/p{p}")
+                    names.append(
+                        f"BM_PacketScenario/{scenario}/h{h}/p{p}{suffix}")
     return names
+
+
+def cache_mode(cfg):
+    """Experiment cache mode: ``"hot"`` or ``"cold"``."""
+    return (cfg.get("cache") or {}).get("mode", "hot")
+
+
+def cache_env(cfg):
+    """Environment variables that select cache behavior in the binary."""
+    cache = cfg.get("cache") or {}
+    env = {"MEMCOPY_CACHE_MODE": cache_mode(cfg)}
+    if cache.get("buffer_bytes") is not None:
+        env["MEMCOPY_CACHE_BUFFER_BYTES"] = str(int(cache["buffer_bytes"]))
+    if cache.get("l3_multiplier") is not None:
+        env["MEMCOPY_CACHE_L3_MULTIPLIER"] = str(cache["l3_multiplier"])
+    if cache.get("stride_bytes") is not None:
+        env["MEMCOPY_CACHE_STRIDE_BYTES"] = str(int(cache["stride_bytes"]))
+    return env
 
 
 def build_filter(cfg):
     scen = "|".join(re.escape(s) for s in cfg["scenarios"])
     hs = "|".join(str(h) for h in cfg["header_sizes"])
     ps = "|".join(str(p) for p in cfg["payload_sizes"])
-    return rf"^BM_PacketScenario/({scen})/h({hs})/p({ps})$"
+    suffix = "/cold" if cache_mode(cfg) == "cold" else ""
+    return rf"^BM_PacketScenario/({scen})/h({hs})/p({ps}){suffix}$"
+
+
+# --- External cache counters ----------------------------------------------
+
+PERF_EVENTS = (
+    "cache-references",
+    "cache-misses",
+    "L1-dcache-loads",
+    "L1-dcache-load-misses",
+    "L1-dcache-stores",
+    "L1-dcache-store-misses",
+    "LLC-loads",
+    "LLC-load-misses",
+    "LLC-stores",
+    "LLC-store-misses",
+)
+
+
+def probe_perf():
+    """Check whether ``perf stat`` can collect hardware counters.
+
+    Returns a dictionary with ``available``, ``reason``, ``events`` and,
+    when available, the resolved ``perf`` executable.
+    """
+    status = {
+        "requested": True,
+        "available": False,
+        "events": list(PERF_EVENTS),
+    }
+    if platform.system() != "Linux":
+        status["reason"] = "perf stat is supported on Linux only"
+        return status
+    perf = shutil.which("perf")
+    if perf is None:
+        status["reason"] = "perf executable not found"
+        return status
+    try:
+        result = subprocess.run(
+            [perf, "stat", "-e", "cycles", "--", "true"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        status["reason"] = f"perf probe failed: {e}"
+        return status
+    if result.returncode != 0:
+        lines = [
+            line.strip()
+            for line in (result.stderr or result.stdout or "").splitlines()
+            if line.strip()
+        ]
+        reason = next(
+            (line for line in lines
+             if "Permission" in line or "perf_event_paranoid" in line
+             or "permission" in line),
+            lines[0] if lines else f"perf exited with {result.returncode}")
+        status["reason"] = reason
+        return status
+    events = []
+    for event in PERF_EVENTS:
+        try:
+            probe = subprocess.run(
+                [perf, "stat", "-e", event, "--", "true"],
+                capture_output=True, text=True, timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 0:
+            events.append(event)
+    if not events:
+        status["reason"] = "perf reported no supported cache events"
+        return status
+    status.update({"available": True, "perf": perf, "events": events})
+    return status
+
+
+def perf_command(perf, cmd, out_path, events=None):
+    """Wrap a benchmark command with ``perf stat -j``."""
+    return [
+        perf, "stat",
+        "-e", ",".join(events or PERF_EVENTS),
+        "-j",
+        "-o", str(out_path),
+        "--", *cmd,
+    ]
+
+
+def _perf_number(raw):
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    text = str(raw).strip().replace(",", "")
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def read_perf_stat(path):
+    """Parse ``perf stat -j`` output for one process.
+
+    Returns ``None`` when no path is supplied or the file is missing.
+    Returns a dictionary with an ``error`` key when the file exists but
+    contains no counters.
+    """
+    if not path:
+        return None
+    perf_path = Path(path)
+    if not perf_path.exists():
+        return None
+
+    events, running = {}, {}
+    for line in perf_path.read_text(
+            encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        event = item.get("event")
+        if not event:
+            continue
+        event = str(event).split(":", 1)[0]
+        value = _perf_number(item.get("counter-value"))
+        if value is not None:
+            events[event] = value
+        percent = _perf_number(item.get("pcnt-running"))
+        if percent is not None:
+            running[event] = percent
+
+    if not events:
+        return {
+            "source": "perf_stat",
+            "error": f"no counters in {perf_path}",
+        }
+    return {
+        "source": "perf_stat",
+        "scope": "process",
+        "events": events,
+        "running_pct": running,
+    }
 
 
 def parse_cpu_list(text):
@@ -274,6 +491,21 @@ def _read_int(path):
 
 
 # --- Environment adapter base ---------------------------------------------
+
+
+def _nice_preexec(nice):
+    """Return a POSIX ``preexec_fn`` that applies @p nice, if requested.
+
+    ``None`` means "leave niceness alone". On Windows, where ``preexec_fn``
+    is unavailable, the helper returns ``None`` as well.
+    """
+    if nice is None or os.name != "posix":
+        return None
+
+    def apply_nice():
+        os.nice(int(nice))
+
+    return apply_nice
 
 
 class EnvironmentAdapter:
@@ -315,9 +547,12 @@ class EnvironmentAdapter:
         """Return the command line to print and execute."""
         return [str(binary), *args]
 
-    def run(self, cmd, cpus, timeout=None):
+    def run(self, cmd, cpus, timeout=None, env=None, nice=None):
         """Execute. Raise CalledProcessError on non-zero exit."""
-        subprocess.run(cmd, check=True, timeout=timeout)
+        preexec = _nice_preexec(nice) if os.name == "posix" else None
+        subprocess.run(
+            cmd, check=True, timeout=timeout, env=env,
+            preexec_fn=preexec if preexec is not None else None)
 
     def system_info(self):
         return {}
@@ -330,6 +565,10 @@ class LinuxEnvironment(EnvironmentAdapter):
     name = "linux"
     TURBO_PATH = Path("/sys/devices/system/cpu/intel_pstate/no_turbo")
     CPU_BASE = Path("/sys/devices/system/cpu")
+    NODE_BASE = Path("/sys/devices/system/node")
+    PROC_CMDLINE = Path("/proc/cmdline")
+    CGROUP_V2_CPUSET = Path("/sys/fs/cgroup/cpuset.cpus.effective")
+    CGROUP_V1_CPUSET = Path("/sys/fs/cgroup/cpuset/cpuset.effective_cpus")
 
     # --- governor / turbo helpers ---
 
@@ -399,81 +638,111 @@ class LinuxEnvironment(EnvironmentAdapter):
     # --- topology ---
 
     def topology_info(self, cpus):
-        info = {}
+        """Collect best-effort CPU topology from sysfs and /proc.
+
+        Missing or unreadable files omit the corresponding field. When the
+        sysfs CPU tree itself is absent the result records ``available:
+        false`` and the reason instead of raising.
+        """
         cpus = [int(c) for c in cpus]
+        if not self.CPU_BASE.exists():
+            return {"source": "sysfs", "available": False}
+
+        info = {"source": "sysfs", "available": True}
+
+        def read_list(path):
+            try:
+                return parse_cpu_list(path.read_text().strip())
+            except (FileNotFoundError, PermissionError, OSError):
+                return None
+
+        online = read_list(self.CPU_BASE / "online")
+        isolated = read_list(self.CPU_BASE / "isolated")
+        if online is not None:
+            info["online_cpus"] = online
+        if isolated is not None:
+            info["isolated_cpus"] = isolated
+        try:
+            info["smt_control"] = (
+                self.CPU_BASE / "smt/control").read_text().strip()
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+
+        try:
+            cmdline = self.PROC_CMDLINE.read_text(encoding="utf-8")
+            for token in cmdline.split():
+                if token.startswith("isolcpus="):
+                    info["isolcpus_boot"] = token.split("=", 1)[1]
+                    break
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+
+        nodes = {}
+        try:
+            for node_dir in sorted(self.NODE_BASE.glob("node[0-9]*")):
+                cpulist = read_list(node_dir / "cpulist")
+                if cpulist is not None:
+                    nodes[node_dir.name] = cpulist
+        except (FileNotFoundError, PermissionError, OSError):
+            pass
+        if nodes:
+            info["numa_nodes"] = nodes
+
         if cpus:
             info["requested_cpus"] = cpus
             siblings, core_ids, package_ids = {}, {}, {}
             for cpu in cpus:
                 base = self.CPU_BASE / f"cpu{cpu}" / "topology"
-                try:
-                    siblings[str(cpu)] = (
-                            base / "thread_siblings_list").read_text().strip()
-                except (FileNotFoundError, PermissionError, OSError):
-                    pass
-                try:
-                    core_ids[str(cpu)] = int(
-                        (base / "core_id").read_text().strip())
-                except (FileNotFoundError, PermissionError, OSError, ValueError):
-                    pass
-                try:
-                    package_ids[str(cpu)] = int(
-                        (base / "physical_package_id").read_text().strip())
-                except (FileNotFoundError, PermissionError, OSError, ValueError):
-                    pass
+                sib_str = _read_text(base / "thread_siblings_list")
+                if sib_str is not None:
+                    siblings[str(cpu)] = parse_cpu_list(sib_str)
+                core = _read_int(base / "core_id")
+                if core is not None:
+                    core_ids[str(cpu)] = core
+                package = _read_int(base / "physical_package_id")
+                if package is not None:
+                    package_ids[str(cpu)] = package
             if siblings:
-                info["thread_siblings_list"] = siblings
+                info["siblings"] = siblings
             if core_ids:
                 info["core_ids"] = core_ids
             if package_ids:
                 info["physical_package_ids"] = package_ids
 
-            warnings = []
-            pinned = set(cpus)
-            for cpu in cpus:
-                sib_str = siblings.get(str(cpu), "")
-                sibs = [s.strip() for s in sib_str.split(",")
-                        if s.strip() and s.strip() != str(cpu)]
-                unmanaged = [s for s in sibs if int(s) not in pinned]
-                if unmanaged:
-                    warnings.append(
-                        f"CPU{cpu} shares a physical core with "
-                        f"CPU{','.join(unmanaged)} which is not pinned — "
-                        "SMT contention likely")
-            if warnings:
-                info["warnings"] = warnings
+            requested = set(cpus)
+            co_located = set()
+            for cpu, group in siblings.items():
+                shared = requested.intersection(group)
+                if int(cpu) in requested and len(shared) > 1:
+                    co_located.update(shared)
+            pinned = {
+                "siblings": {
+                    str(cpu): group for cpu, group in siblings.items()
+                },
+                "all_online": (
+                    all(cpu in online for cpu in cpus)
+                    if online is not None else None),
+                "any_isolated": (
+                    any(cpu in isolated for cpu in cpus)
+                    if isolated is not None else None),
+                "co_located_cpus": sorted(co_located),
+            }
+            info["pinned"] = pinned
 
-        for name, rel in (
-                ("isolated_cpus", "isolated"),
-                ("online_cpus", "online"),
-                ("smt_control", "smt/control"),
+        try:
+            info["orchestrator_affinity"] = sorted(os.sched_getaffinity(0))
+        except (AttributeError, OSError):
+            pass
+
+        for key, path in (
+                ("cgroup_cpuset", self.CGROUP_V2_CPUSET),
+                ("cgroup_cpuset", self.CGROUP_V1_CPUSET),
         ):
-            try:
-                value = (self.CPU_BASE / rel).read_text().strip()
-                if value:
-                    info[name] = value
-            except (FileNotFoundError, PermissionError, OSError):
-                pass
-
-        try:
-            nodes = sorted(
-                p.name for p in Path("/sys/devices/system/node").glob("node[0-9]*")
-                if p.is_dir()
-            )
-            if nodes:
-                info["numa_nodes"] = nodes
-        except (FileNotFoundError, PermissionError, OSError):
-            pass
-
-        try:
-            out = subprocess.run(
-                ["lscpu", "-J"], check=True, capture_output=True,
-                text=True, timeout=5,
-            ).stdout
-            info["lscpu"] = json.loads(out)
-        except (FileNotFoundError, subprocess.CalledProcessError,
-                subprocess.TimeoutExpired, json.JSONDecodeError):
-            pass
+            if key in info:
+                continue
+            value = _read_text(path)
+            if value is not None:
+                info[key] = parse_cpu_list(value)
 
         return info
 
@@ -526,7 +795,7 @@ class LinuxEnvironment(EnvironmentAdapter):
         if env_cfg.get("nice") is not None:
             ok, reason = self.check_nice(env_cfg["nice"])
             if ok:
-                applied["nice"] = reason
+                applied["nice"] = int(env_cfg["nice"])
                 self._applied_nice = int(env_cfg["nice"])
             else:
                 skipped["nice"] = reason
@@ -619,7 +888,7 @@ class MacOSEnvironment(EnvironmentAdapter):
         if env_cfg.get("nice") is not None:
             ok, reason = self.check_nice(env_cfg["nice"])
             if ok:
-                applied["nice"] = reason
+                applied["nice"] = int(env_cfg["nice"])
                 self._applied_nice = int(env_cfg["nice"])
             else:
                 skipped["nice"] = reason
@@ -758,7 +1027,7 @@ class WindowsEnvironment(EnvironmentAdapter):
         if env_cfg.get("nice") is not None:
             ok, reason = self.check_nice(env_cfg["nice"])
             if ok:
-                applied["nice"] = reason
+                applied["nice"] = int(env_cfg["nice"])
                 self._applied_nice = int(env_cfg["nice"])
             else:
                 skipped["nice"] = reason
@@ -784,13 +1053,13 @@ class WindowsEnvironment(EnvironmentAdapter):
         # command line is plain.
         return [str(binary), *args]
 
-    def run(self, cmd, cpus, timeout=None):
+    def run(self, cmd, cpus, timeout=None, env=None):
         if not cpus and self._applied_nice is None:
-            subprocess.run(cmd, check=True, timeout=timeout)
+            subprocess.run(cmd, check=True, timeout=timeout, env=env)
             return
 
         import ctypes  # windll is only available on Windows
-        proc = subprocess.Popen(cmd)
+        proc = subprocess.Popen(cmd, env=env)
 
         kernel32 = ctypes.windll.kernel32
         PROCESS_SET_INFORMATION = 0x0200
@@ -958,8 +1227,33 @@ def normalize_context(context):
     return {key: context[key] for key in keep if key in context}
 
 
-def ingest_gbench_json(path, round_info, log):
-    """Convert a Google Benchmark JSON file into observations."""
+BENCHMARK_STANDARD_KEYS = {
+    "name", "run_name", "family_index", "per_family_instance_index",
+    "run_type", "repetitions", "repetition_index", "threads", "iterations",
+    "real_time", "cpu_time", "time_unit", "bytes_per_second",
+    "items_per_second", "label", "error_occurred", "error_message",
+    "skipped", "complexity_n", "max_iterations", "min_time", "max_time",
+}
+
+
+def _benchmark_counters(bm):
+    """Numeric user counters reported alongside one benchmark record."""
+    counters = {}
+    for key, value in bm.items():
+        if key in BENCHMARK_STANDARD_KEYS:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        counters[key] = float(value)
+    return counters
+
+
+def ingest_gbench_json(path, round_info, log, cache=None):
+    """Convert a Google Benchmark JSON file into observations.
+
+    ``cache`` optionally carries external process-level counters collected
+    by ``perf stat``; it is attached to every observation of this launch.
+    """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     context = normalize_context(data.get("context") or {})
     added = 0
@@ -981,12 +1275,16 @@ def ingest_gbench_json(path, round_info, log):
             "warmup": round_info.warmup,
             "name": name,
             "repetition": repetition,
+            "mode": bench_stats.benchmark_mode(name),
             "scenario": parsed[0] if parsed else None,
             "header": parsed[1] if parsed else None,
             "payload": parsed[2] if parsed else None,
             "bytes": (parsed[1] + parsed[2]) if parsed else None,
             "context": context,
+            "counters": _benchmark_counters(bm),
         }
+        if cache:
+            rec["cache"] = cache
 
         reason = bm.get("error_message")
         if bm.get("error_occurred") or bm.get("skipped") or reason:
@@ -1032,25 +1330,33 @@ def slugify(name):
 # --- Round execution ------------------------------------------------------
 
 
-def launch(adapter, binary, cfg, out_json, filter_re):
-    """Run the benchmark once. Returns (ok, reason)."""
+def launch(adapter, binary, cfg, out_json, filter_re, perf=None,
+           perf_out=None):
+    """Run the benchmark once. Returns (ok, reason, cache)."""
     cpus = cfg["env"].get("taskset_cpus") or []
     cmd = adapter.command(binary, benchmark_args(cfg, out_json, filter_re),
                           cpus)
+    env = {**os.environ, **cache_env(cfg)}
+    if perf and perf.get("available") and perf_out:
+        perf_path = Path(perf_out)
+        perf_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd = perf_command(
+            perf["perf"], cmd, perf_path, perf.get("events"))
     # nice is applied by the adapter: via `nice -n N` in command() on POSIX,
     # via SetPriorityClass in run() on Windows. Do not pass it again here.
     print("[run]", " ".join(str(part) for part in cmd), flush=True)
     try:
-        adapter.run(cmd, cpus, timeout=float(cfg["timeout_s"]))
-        return True, None
+        adapter.run(cmd, cpus, timeout=float(cfg["timeout_s"]), env=env)
+        cache = read_perf_stat(perf_out) if perf_out else None
+        return True, None, cache
     except subprocess.TimeoutExpired:
-        return False, f"timeout after {cfg['timeout_s']}s"
+        return False, f"timeout after {cfg['timeout_s']}s", None
     except subprocess.CalledProcessError as e:
-        return False, f"exit code {e.returncode}"
+        return False, f"exit code {e.returncode}", None
     except subprocess.SubprocessError as e:
-        return False, f"failed to start: {e}"
+        return False, f"failed to start: {e}", None
     except OSError as e:
-        return False, f"failed to start: {e}"
+        return False, f"failed to start: {e}", None
 
 
 def handle_failure(cfg, log, round_info, name, reason, failures):
@@ -1070,16 +1376,16 @@ def run_round_batch(adapter, binary, cfg, filter_re, round_info, raw_dir, log):
         ingest_gbench_json(out_json, round_info, log)
         return failures
 
-    ok, reason = launch(adapter, binary, cfg, out_json, filter_re)
+    ok, reason, cache = launch(adapter, binary, cfg, out_json, filter_re)
     if ok:
-        ingest_gbench_json(out_json, round_info, log)
+        ingest_gbench_json(out_json, round_info, log, cache)
     else:
         handle_failure(cfg, log, round_info, None, reason, failures)
     return failures
 
 
 def run_round_per_benchmark(adapter, binary, cfg, names, round_info, raw_dir,
-                            log):
+                            log, perf=None):
     failures = []
     rng = random.Random(int(cfg["seed"]) * 1000 + round_info.index)
     order = list(names)
@@ -1093,21 +1399,25 @@ def run_round_per_benchmark(adapter, binary, cfg, names, round_info, raw_dir,
                for rep in range(repetitions)):
             continue
         out_json = round_dir / f"{slugify(name)}.json"
+        perf_out = round_dir / f"{slugify(name)}.perf.json"
         print(f"[round {round_info.index}] {position}/{len(order)} {name}",
               flush=True)
         if out_json.exists():
-            ingest_gbench_json(out_json, round_info, log)
+            cache = read_perf_stat(perf_out) if perf else None
+            ingest_gbench_json(out_json, round_info, log, cache)
             continue
-        ok, reason = launch(adapter, binary, cfg, out_json,
-                            rf"^{re.escape(name)}$")
+        ok, reason, cache = launch(
+            adapter, binary, cfg, out_json, rf"^{re.escape(name)}$",
+            perf=perf, perf_out=perf_out if perf else None)
         if ok:
-            ingest_gbench_json(out_json, round_info, log)
+            ingest_gbench_json(out_json, round_info, log, cache)
         else:
             handle_failure(cfg, log, round_info, name, reason, failures)
     return failures
 
 
-def execute_plan(adapter, binary, cfg, names, rounds, filter_re, run_dir, log):
+def execute_plan(adapter, binary, cfg, names, rounds, filter_re, run_dir, log,
+                 perf=None):
     raw_dir = Path(run_dir) / "raw"
     failures = []
     for position, round_info in enumerate(rounds, 1):
@@ -1116,7 +1426,7 @@ def execute_plan(adapter, binary, cfg, names, rounds, filter_re, run_dir, log):
               f"{'discarded' if round_info.warmup else 'measured'}")
         if cfg["isolation"] == "per-benchmark":
             failures.extend(run_round_per_benchmark(
-                adapter, binary, cfg, names, round_info, raw_dir, log))
+                adapter, binary, cfg, names, round_info, raw_dir, log, perf))
         else:
             failures.extend(run_round_batch(
                 adapter, binary, cfg, filter_re, round_info, raw_dir, log))
@@ -1242,6 +1552,12 @@ def print_plan(cfg, names, rounds):
     print(f"  env:         governor={cfg['env'].get('governor')} "
           f"no_turbo={cfg['env'].get('no_turbo')} "
           f"cpus={cfg['env'].get('taskset_cpus')}")
+    cache = cfg.get("cache") or {}
+    print(f"  cache:       mode={cache.get('mode')} "
+          f"buffer_bytes={cache.get('buffer_bytes')} "
+          f"l3_multiplier={cache.get('l3_multiplier')} "
+          f"stride_bytes={cache.get('stride_bytes')} "
+          f"perf_stat={cache.get('perf_stat')}")
     if cfg["isolation"] == "per-benchmark" and len(rounds):
         rng = random.Random(int(cfg["seed"]) * 1000)
         preview = list(names)
@@ -1322,7 +1638,8 @@ def main(argv):
                   file=sys.stderr)
             return 2
 
-        available = list_registered_benchmarks(binary)
+        available = list_registered_benchmarks(
+            binary, env={**os.environ, **cache_env(cfg)})
         missing = check_requested_coverage(available, cfg)
         if missing:
             print(f"{len(missing)} requested (scenario, H, P) not registered:",
@@ -1358,8 +1675,21 @@ def main(argv):
     env_meta = {}
     system = {}
     failures = []
+    perf = None
 
     if not args.stats_only:
+        cache = cfg.get("cache") or {}
+        if cache_mode(cfg) == "cold" and cache.get("perf_stat"):
+            perf = probe_perf()
+            if not perf.get("available"):
+                print(f"[note] cache counters unavailable: {perf.get('reason')}",
+                      file=sys.stderr)
+            elif cfg["isolation"] != "per-benchmark":
+                print("[note] cold cache counters are process-scoped; "
+                      "using per-benchmark isolation for attribution.",
+                      file=sys.stderr)
+                cfg["isolation"] = "per-benchmark"
+
         if (cfg["isolation"] == "per-benchmark"
                 and int(cfg["repetitions"]) > 1 and cfg.get("interleave")):
             print("[note] per-benchmark isolation runs a single benchmark per "
@@ -1367,9 +1697,14 @@ def main(argv):
                   file=sys.stderr)
         adapter = make_adapter()
         env_meta = adapter.apply(cfg["env"])
+        env_meta["cache"] = {
+            "config": cfg.get("cache"),
+            "perf_stat": perf or {"requested": False},
+        }
         try:
             failures = execute_plan(
-                adapter, binary, cfg, names, rounds, filter_re, run_dir, log)
+                adapter, binary, cfg, names, rounds, filter_re, run_dir, log,
+                perf=perf)
             env_meta["run_status"] = ("ok" if not failures else f"partial: {len(failures)} failures")
         except KeyboardInterrupt:
             print("\nInterrupted; measurements so far are preserved.",

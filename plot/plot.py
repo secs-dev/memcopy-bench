@@ -38,7 +38,7 @@ PALETTE = [
     "#dd4477",  # Crimson Rose
 ]
 
-SCENARIO_RE = re.compile(r"^BM_PacketScenario/([^/]+)/h(\d+)/p(\d+)$")
+SCENARIO_RE = re.compile(r"^BM_PacketScenario/([^/]+)/h(\d+)/p(\d+)(?:/(cold))?$")
 METHOD_RE = re.compile(r"^(BM_\w+)/(\d+)")
 PERCENTILE_RE = re.compile(r"^p(\d+(?:\.\d+)?)$")
 
@@ -139,7 +139,8 @@ def classify_method(name: str):
     """Return (category, key, x) for a benchmark name, or None."""
     match = SCENARIO_RE.match(name)
     if match:
-        return "scenario", (match.group(1), int(match.group(2))), int(
+        mode = "cold" if match.group(4) else "hot"
+        return "scenario", (match.group(1), int(match.group(2)), mode), int(
             match.group(3))
 
     match = METHOD_RE.match(name)
@@ -165,7 +166,8 @@ def collect_points(data) -> tuple[list[Point], list[dict], bool]:
             header = entry.get("header")
             payload = entry.get("payload")
             if scenario is not None:
-                category, key, x = "scenario", (scenario, header), payload
+                mode = entry.get("mode") or "hot"
+                category, key, x = "scenario", (scenario, header, mode), payload
             else:
                 classified = classify_method(name)
                 if not classified:
@@ -412,7 +414,10 @@ def plot(input_path: str, output_target: str) -> None:
     if is_stats:
         def label_for(key):
             if isinstance(key, tuple) and len(key) > 1:
-                return SCENARIO_LABELS.get(key[0], key[0])
+                label = SCENARIO_LABELS.get(key[0], key[0])
+                if len(key) > 2 and key[2] == "cold":
+                    label += " (cold)"
+                return label
             return str(key).removeprefix("BM_").removeprefix("Copy")
 
         prefix = "packet_scenario" if scenarios else "copy"

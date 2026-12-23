@@ -7,6 +7,7 @@ cc_binary(
     srcs = ["packet_scenario_benchmark.cpp"],
     deps = [
         "//lib/buffers:abstract",
+        "//lib/buffers:cold",
         "//lib/memory/copy:copy",
         "//lib/scenarious:scenarios",
         "@google_benchmark//:benchmark",

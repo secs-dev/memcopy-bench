@@ -227,16 +227,19 @@ def benchmark_meta(name: str, entry: dict) -> dict:
         return {
             "kind": "scenario",
             "method": entry["scenario"],
+            "mode": entry.get("mode"),
             "header": entry.get("header"),
             "size": entry.get("payload"),
         }
     match = METHOD_RE.match(name)
     if not match:
-        return {"kind": "other", "method": name, "header": None, "size": None}
+        return {"kind": "other", "method": name, "mode": entry.get("mode"),
+                "header": None, "size": None}
     raw, size = match.group(1), int(match.group(2))
     return {
         "kind": "fixed" if raw.endswith("_Fixed") else "dynamic",
         "method": raw.removesuffix("_Fixed"),
+        "mode": entry.get("mode"),
         "header": None,
         "size": size,
     }
@@ -348,8 +351,8 @@ def experiment_items(experiment: dict) -> dict:
     for key, value in experiment.items():
         if key == "scenarios" and isinstance(value, list):
             items["scenarios"] = ", ".join(scenario_label(s) for s in value)
-        elif key == "env":
-            items["env"] = readable_env(value)
+        elif key in ("env", "cache"):
+            items[key] = readable_env(value)
         else:
             items[key] = value
     return items
@@ -498,6 +501,8 @@ def scenario_section(stats: dict) -> str:
         "observations": totals.get("observations"),
         "warmup observations": totals.get("warmup_observations"),
         "benchmarks": totals.get("benchmarks"),
+        "cold benchmarks": totals.get("cold_benchmarks"),
+        "cache benchmarks": totals.get("cache_benchmarks"),
         "failed launches": totals.get("failed_launches"),
         "runs": config.get("runs"),
         "warmup runs": config.get("warmup_runs"),
@@ -508,6 +513,91 @@ def scenario_section(stats: dict) -> str:
     }
     parts.append("<h3>Run summary</h3>")
     parts.append(kv_table(summary))
+    return "\n".join(parts)
+
+
+def _cache_value(entry, key):
+    summary = ((entry.get("cache") or {}).get("derived") or {}).get(key) or {}
+    return summary.get("median")
+
+
+def _format_rate(value):
+    return "—" if value is None else f"{value * 100:.2f}%"
+
+
+def cache_section(stats: dict) -> str:
+    """Separate section for cold buffer parameters and cache counters."""
+    benchmarks = stats.get("benchmarks") or {}
+    config = stats.get("config") or {}
+    cache_cfg = config.get("cache") or {}
+    cold = [
+        (name, entry)
+        for name, entry in sorted(benchmarks.items())
+        if entry.get("mode") == "cold" or entry.get("cold")
+    ]
+    counted = [
+        (name, entry)
+        for name, entry in sorted(benchmarks.items())
+        if entry.get("cache")
+    ]
+    if not cold and not counted and (cache_cfg.get("mode") != "cold" if cache_cfg else True):
+        return ""
+
+    parts = []
+    if cache_cfg:
+        summary = {
+            "mode": cache_cfg.get("mode"),
+            "buffer_bytes": cache_cfg.get("buffer_bytes"),
+            "l3_multiplier": cache_cfg.get("l3_multiplier"),
+            "stride_bytes": cache_cfg.get("stride_bytes"),
+            "perf_stat": cache_cfg.get("perf_stat"),
+        }
+        parts.append(kv_table(summary))
+
+    if cold:
+        rows = []
+        for _name, entry in cold:
+            buffer = entry.get("cold") or {}
+            rows.append([
+                scenario_label(entry.get("scenario")),
+                entry.get("header"),
+                entry.get("payload"),
+                buffer.get("cold_buffer_bytes"),
+                buffer.get("cold_stride_bytes"),
+                buffer.get("cold_slots"),
+            ])
+        parts.append("<h3>Cold buffer</h3>")
+        parts.append(data_table(
+            ["Scenario", "H", "Payload", "Buffer bytes", "Stride bytes",
+             "Slots"], rows))
+
+    if counted:
+        rows = []
+        for _name, entry in counted:
+            rows.append([
+                scenario_label(entry.get("scenario")),
+                entry.get("header"),
+                entry.get("payload"),
+                _format_rate(_cache_value(entry, "l1d_load_miss_rate")),
+                _format_rate(_cache_value(entry, "l1d_store_miss_rate")),
+                _format_rate(_cache_value(entry, "llc_load_miss_rate")),
+                _format_rate(_cache_value(entry, "cache_miss_rate")),
+                fmt(_cache_value(entry, "l1d_load_misses_per_iteration")),
+                fmt(_cache_value(entry, "llc_load_misses_per_iteration")),
+            ])
+        parts.append("<h3>Cache counters</h3>")
+        parts.append(
+            '<p class="muted">Median values over rounds; counters are '
+            "collected once per benchmark process.</p>")
+        parts.append(data_table(
+            ["Scenario", "H", "Payload", "L1D load miss", "L1D store miss",
+             "LLC load miss", "Cache miss", "L1D load misses/iter",
+             "LLC load misses/iter"], rows))
+
+    if cold and not counted:
+        parts.append(
+            '<p class="muted">Cache counters are not available for this '
+            "run; see warnings.</p>")
     return "\n".join(parts)
 
 
@@ -606,6 +696,7 @@ def build_report(stats: dict, meta: dict | None, plots: list[Plot],
         "plots directory": str(plots_dir or output.parent),
         "generated_at": generated,
     }
+    cache_html = cache_section(stats)
     document = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -622,6 +713,7 @@ def build_report(stats: dict, meta: dict | None, plots: list[Plot],
     <a href="#overview">Overview</a>
     <a href="#system">System</a>
     <a href="#scenarios">Scenarios</a>
+    <a href="#cache">Cold cache</a>
     <a href="#warnings">Warnings</a>
     <a href="#plots">Plots and tables</a>
   </nav>
@@ -640,6 +732,11 @@ def build_report(stats: dict, meta: dict | None, plots: list[Plot],
 <section id="scenarios">
   <h2>Scenarios and measurements</h2>
   {scenario_section(stats)}
+</section>
+
+<section id="cache">
+  <h2>Cold cache</h2>
+  {cache_html or '<p class="muted">No cold cache data.</p>'}
 </section>
 
 <section id="warnings">

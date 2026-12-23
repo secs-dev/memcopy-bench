@@ -14,7 +14,8 @@ import bench_stats as bs  # noqa: E402
 
 
 def observation(round_, name, cpu, real=None, warmup=False, status="ok",
-                repetition=0, context=None, bytes_per_second=None):
+                repetition=0, context=None, bytes_per_second=None,
+                cache=None, counters=None, iterations=100):
     parsed = bs.parse_benchmark_name(name)
     rec = {
         "round": round_,
@@ -22,16 +23,22 @@ def observation(round_, name, cpu, real=None, warmup=False, status="ok",
         "name": name,
         "repetition": repetition,
         "status": status,
+        "mode": bs.benchmark_mode(name),
         "scenario": parsed[0] if parsed else None,
         "header": parsed[1] if parsed else None,
         "payload": parsed[2] if parsed else None,
         "bytes": (parsed[1] + parsed[2]) if parsed else None,
         "cpu_time_ns": cpu,
         "real_time_ns": cpu if real is None else real,
+        "iterations": iterations,
         "context": context or {},
     }
     if bytes_per_second is not None:
         rec["bytes_per_second"] = bytes_per_second
+    if cache is not None:
+        rec["cache"] = cache
+    if counters is not None:
+        rec["counters"] = counters
     if status != "ok":
         rec["reason"] = status
     return rec
@@ -237,7 +244,7 @@ class OutputTests(unittest.TestCase):
             loaded = json.loads(json_path.read_text(encoding="utf-8"))
             self.assertEqual(loaded["schema"], bs.SCHEMA)
             header = csv_path.read_text(encoding="utf-8").splitlines()[0]
-            self.assertTrue(header.startswith("name,scenario,header"))
+            self.assertTrue(header.startswith("name,scenario,mode,header"))
 
     def test_format_summary(self):
         observations = [observation(0, "BM_PacketScenario/Memcpy/h8/p64",
@@ -246,6 +253,73 @@ class OutputTests(unittest.TestCase):
                                {"name": "fmt", "runs": 3, "repetitions": 1})
         text = bs.format_summary(stats)
         self.assertIn("BM_PacketScenario/Memcpy/h8/p64", text)
+
+
+class CacheStatsTests(unittest.TestCase):
+    EVENTS = {
+        "cache-references": 1000.0,
+        "cache-misses": 100.0,
+        "L1-dcache-loads": 800.0,
+        "L1-dcache-load-misses": 80.0,
+        "L1-dcache-stores": 200.0,
+        "L1-dcache-store-misses": 20.0,
+        "LLC-loads": 700.0,
+        "LLC-load-misses": 70.0,
+        "LLC-stores": 100.0,
+        "LLC-store-misses": 10.0,
+    }
+
+    def test_benchmark_mode_parses_hot_and_cold_names(self):
+        self.assertEqual(
+            bs.benchmark_mode("BM_PacketScenario/Memcpy/h8/p64"), "hot")
+        self.assertEqual(
+            bs.benchmark_mode("BM_PacketScenario/Memcpy/h8/p64/cold"),
+            "cold")
+        self.assertIsNone(bs.benchmark_mode("not-a-benchmark"))
+
+    def test_cache_rates_and_per_iteration_are_summarized(self):
+        cache = {"source": "perf_stat", "scope": "process",
+                 "events": dict(self.EVENTS)}
+        observations = [
+            observation(0, "BM_PacketScenario/Memcpy/h8/p64/cold", 3.0,
+                        cache=cache, iterations=1000),
+            observation(1, "BM_PacketScenario/Memcpy/h8/p64/cold", 3.0,
+                        cache=cache, iterations=1000),
+        ]
+        stats = bs.build_stats(
+            observations,
+            {"name": "cache", "runs": 2, "repetitions": 1,
+             "cache": {"mode": "cold", "perf_stat": True}})
+        entry = stats["benchmarks"]["BM_PacketScenario/Memcpy/h8/p64/cold"]
+        self.assertEqual(entry["mode"], "cold")
+        self.assertEqual(stats["totals"]["cold_benchmarks"], 1)
+        self.assertEqual(stats["totals"]["cache_benchmarks"], 1)
+        derived = entry["cache"]["derived"]
+        self.assertAlmostEqual(derived["cache_miss_rate"]["median"], 0.1)
+        self.assertAlmostEqual(
+            derived["l1d_load_miss_rate"]["median"], 0.1)
+        self.assertAlmostEqual(
+            derived["l1d_load_misses_per_iteration"]["median"], 0.08)
+        self.assertEqual(entry["cache"]["scope"], "process")
+        self.assertEqual(entry["cache"]["rounds"], 2)
+
+    def test_cold_buffer_counters_are_preserved(self):
+        observations = [
+            observation(
+                0, "BM_PacketScenario/Memcpy/h8/p64/cold", 3.0,
+                counters={"cold_buffer_bytes": 25165824,
+                          "cold_stride_bytes": 128,
+                          "cold_slots": 196608}),
+        ]
+        stats = bs.build_stats(
+            observations,
+            {"name": "cold", "runs": 1, "repetitions": 1,
+             "cache": {"mode": "cold", "perf_stat": True}})
+        entry = stats["benchmarks"]["BM_PacketScenario/Memcpy/h8/p64/cold"]
+        self.assertEqual(entry["cold"]["cold_buffer_bytes"], 25165824)
+        self.assertEqual(entry["cold"]["cold_stride_bytes"], 128)
+        self.assertIn(
+            "cold cache counters are unavailable", " ".join(stats["warnings"]))
 
 
 if __name__ == "__main__":

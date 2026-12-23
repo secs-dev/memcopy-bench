@@ -48,7 +48,8 @@ DEFAULT_STATS = {
 # Logical metric name -> field in an observation.
 METRICS = {"cpu": "cpu_time_ns", "real": "real_time_ns"}
 
-NAME_RE = re.compile(r"^BM_PacketScenario/([^/]+)/h(\d+)/p(\d+)$")
+NAME_RE = re.compile(
+    r"^BM_PacketScenario/([^/]+)/h(\d+)/p(\d+)(?:/(cold))?$")
 
 
 # --- Configuration --------------------------------------------------------
@@ -107,6 +108,18 @@ def read_measurements(path):
 def parse_benchmark_name(name):
     m = NAME_RE.match(name or "")
     return (m.group(1), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def benchmark_mode(name):
+    """Return ``"cold"`` for cold-suffixed names, else ``"hot"``.
+
+    Returns ``None`` when the name does not follow the packet-scenario
+    contract.
+    """
+    m = NAME_RE.match(name or "")
+    if not m:
+        return None
+    return "cold" if m.group(4) else "hot"
 
 
 def _clean(values):
@@ -376,6 +389,15 @@ def _build_warnings(groups, observations, scfg, cfg):
                     warnings.append(
                         f"{name}: bytes_per_second disagrees with "
                         f"bytes/time by {delta:.1%}")
+
+    cache_cfg = cfg.get("cache") or {}
+    if cache_cfg.get("mode") == "cold" and cache_cfg.get("perf_stat", True):
+        if groups and not any(
+                (rec.get("cache") or {}).get("events")
+                for records in groups.values() for rec in records):
+            warnings.append(
+                "cold cache counters are unavailable; perf stat was "
+                "skipped or unsupported")
     return warnings
 
 
@@ -384,6 +406,131 @@ def rec_field(rec):
     if rec.get("real_time_ns") is not None:
         return "real_time_ns"
     return "cpu_time_ns"
+
+
+CACHE_EVENTS = (
+    "cache-references",
+    "cache-misses",
+    "L1-dcache-loads",
+    "L1-dcache-load-misses",
+    "L1-dcache-stores",
+    "L1-dcache-store-misses",
+    "LLC-loads",
+    "LLC-load-misses",
+    "LLC-stores",
+    "LLC-store-misses",
+)
+
+CACHE_RATES = {
+    "cache_miss_rate": ("cache-misses", "cache-references"),
+    "l1d_load_miss_rate": ("L1-dcache-load-misses", "L1-dcache-loads"),
+    "l1d_store_miss_rate": ("L1-dcache-store-misses", "L1-dcache-stores"),
+    "llc_load_miss_rate": ("LLC-load-misses", "LLC-loads"),
+    "llc_store_miss_rate": ("LLC-store-misses", "LLC-stores"),
+}
+
+CACHE_PER_ITERATION = {
+    "cache_misses_per_iteration": "cache-misses",
+    "l1d_load_misses_per_iteration": "L1-dcache-load-misses",
+    "l1d_store_misses_per_iteration": "L1-dcache-store-misses",
+    "llc_load_misses_per_iteration": "LLC-load-misses",
+}
+
+COLD_COUNTERS = ("cold_buffer_bytes", "cold_stride_bytes", "cold_slots")
+
+
+def _cache_block(records, scfg):
+    """Summarize external cache counters collected once per process.
+
+    ``perf stat`` wraps a whole benchmark process, so a single counter set
+    covers all repetitions of one round. Repetitions share it; the totals
+    are deduplicated by round and normalized by that round's iterations.
+    """
+    by_round = {}
+    for rec in records:
+        cache = rec.get("cache") or {}
+        events = cache.get("events") or {}
+        if not events:
+            continue
+        rnd = rec.get("round")
+        if rnd in by_round:
+            continue
+        iterations = sum(
+            float(other.get("iterations") or 0)
+            for other in records
+            if other.get("round") == rnd
+            and other.get("iterations") is not None
+        )
+        by_round[rnd] = {
+            "events": events,
+            "iterations": iterations,
+            "running_pct": cache.get("running_pct") or {},
+            "source": cache.get("source") or "perf_stat",
+        }
+    if not by_round:
+        return None
+
+    qs = scfg["percentiles"]
+    counters = {}
+    for event in CACHE_EVENTS:
+        values = [
+            entry["events"][event]
+            for entry in by_round.values()
+            if entry["events"].get(event) is not None
+        ]
+        if values:
+            counters[event] = summarize(values, qs, scfg["ci_level"])
+
+    rates = {}
+    for name, (numerator, denominator) in CACHE_RATES.items():
+        values = []
+        for entry in by_round.values():
+            num = entry["events"].get(numerator)
+            den = entry["events"].get(denominator)
+            if num is not None and den:
+                values.append(num / den)
+        if values:
+            rates[name] = summarize(values, qs, scfg["ci_level"])
+
+    per_iteration = {}
+    for name, event in CACHE_PER_ITERATION.items():
+        values = []
+        for entry in by_round.values():
+            value = entry["events"].get(event)
+            if value is not None and entry["iterations"] > 0:
+                values.append(value / entry["iterations"])
+        if values:
+            per_iteration[name] = summarize(values, qs, scfg["ci_level"])
+
+    return {
+        "source": next(iter(by_round.values()))["source"],
+        "scope": "process",
+        "rounds": len(by_round),
+        "iterations": {
+            str(rnd): entry["iterations"]
+            for rnd, entry in sorted(by_round.items())
+        },
+        "running_pct": {
+            str(rnd): entry["running_pct"]
+            for rnd, entry in sorted(by_round.items())
+        },
+        "counters": counters,
+        "derived": {**rates, **per_iteration},
+    }
+
+
+def _cold_block(records):
+    """Return cold-buffer parameters reported by the benchmark counters."""
+    for rec in records:
+        counters = rec.get("counters") or {}
+        found = {
+            key: counters[key]
+            for key in COLD_COUNTERS
+            if counters.get(key) is not None
+        }
+        if found:
+            return found
+    return None
 
 
 def build_stats(observations, cfg, extra_meta=None):
@@ -406,6 +553,7 @@ def build_stats(observations, cfg, extra_meta=None):
             "header": header,
             "payload": payload,
             "bytes": byte_count,
+            "mode": benchmark_mode(name),
             "n": len(records),
             "metrics": {},
             "discarded": [],
@@ -417,6 +565,12 @@ def build_stats(observations, cfg, extra_meta=None):
             entry["discarded"].extend(
                 {"metric": metric, "value": value, "reason": reason}
                 for value, reason in dropped)
+        cache = _cache_block(records, scfg)
+        if cache:
+            entry["cache"] = cache
+        cold = _cold_block(records)
+        if cold:
+            entry["cold"] = cold
         benchmarks[name] = entry
 
     contexts = _contexts(observations)
@@ -430,6 +584,7 @@ def build_stats(observations, cfg, extra_meta=None):
             "repetitions": cfg.get("repetitions", 1),
             "isolation": cfg.get("isolation", "batch"),
             "seed": cfg.get("seed", 0),
+            "cache": cfg.get("cache"),
             "stats": scfg,
         },
         "totals": {
@@ -437,6 +592,11 @@ def build_stats(observations, cfg, extra_meta=None):
             "warmup_observations": warmup_count,
             "benchmarks": len(benchmarks),
             "failed_launches": len(gaps),
+            "cold_benchmarks": sum(
+                1 for entry in benchmarks.values()
+                if entry.get("mode") == "cold"),
+            "cache_benchmarks": sum(
+                1 for entry in benchmarks.values() if entry.get("cache")),
         },
         "environment": contexts,
         "benchmarks": benchmarks,
@@ -452,9 +612,12 @@ def build_stats(observations, cfg, extra_meta=None):
 
 
 CSV_COLUMNS = [
-    "name", "scenario", "header", "payload", "bytes", "metric", "n",
+    "name", "scenario", "mode", "header", "payload", "bytes", "metric", "n",
     "mean", "median", "std", "cv", "mad", "min", "max",
     "ci95_lo", "ci95_hi", "p05", "p25", "p75", "p95",
+    "cache_miss_rate", "l1d_load_miss_rate", "l1d_store_miss_rate",
+    "llc_load_miss_rate", "cache_misses_per_iteration",
+    "l1d_load_misses_per_iteration", "llc_load_misses_per_iteration",
 ]
 
 
@@ -470,15 +633,17 @@ def write_stats_csv(stats, path):
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = []
     for name, entry in sorted(stats["benchmarks"].items()):
+        cache_derived = (entry.get("cache") or {}).get("derived") or {}
         for metric in METRICS:
             block = entry["metrics"].get(metric) or {}
             summary = block.get("time_ns")
             if not summary:
                 continue
             ci = summary.get("ci95_mean") or [None, None]
-            rows.append({
+            row = {
                 "name": name,
                 "scenario": entry.get("scenario"),
+                "mode": entry.get("mode"),
                 "header": entry.get("header"),
                 "payload": entry.get("payload"),
                 "bytes": entry.get("bytes"),
@@ -497,7 +662,13 @@ def write_stats_csv(stats, path):
                 "p25": summary.get("p25"),
                 "p75": summary.get("p75"),
                 "p95": summary.get("p95"),
-            })
+            }
+            for key in CSV_COLUMNS:
+                if key in row:
+                    continue
+                summary_value = cache_derived.get(key) or {}
+                row[key] = summary_value.get("median")
+            rows.append(row)
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
         writer.writeheader()
