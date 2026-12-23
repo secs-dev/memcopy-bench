@@ -5,7 +5,7 @@
 template parameters of benchmarks without constructing objects.
 
 ```cpp
-#include "lib/scenarious/scenarios.h"
+#include "lib/scenarios/scenarios.h"
 
 namespace sc = memcopy_bench::scenarios;
 

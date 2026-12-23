@@ -1,0 +1,45 @@
+{
+  "name": "example",
+  "workload": "PacketScenario",
+  "impls": [
+    "Memcpy",
+    "Small",
+    "Words64"
+  ],
+  "params": {
+    "header": [
+      8,
+      16
+    ],
+    "payload": [
+      64,
+      128,
+      512,
+      1500,
+      4096
+    ]
+  },
+  "min_time": "1s",
+  "env": {
+    "taskset_cpus": [
+      2
+    ],
+    "governor": "performance",
+    "no_turbo": true
+  },
+  "runs": 1,
+  "warmup_runs": 0,
+  "repetitions": 1,
+  "isolation": "batch",
+  "seed": 0,
+  "stats": {
+    "percentiles": [
+      5,
+      25,
+      50,
+      75,
+      95
+    ],
+    "trim": "none"
+  }
+}

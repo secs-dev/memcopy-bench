@@ -1,0 +1,15 @@
+load("@rules_cc//cc:defs.bzl", "cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+# Hand-written example showing what tools/gen_experiment.py emits under
+# experiments/generated/<stem>/.
+cc_binary(
+    name = "memset_quick",
+    srcs = ["memset_quick.cpp"],
+    deps = [
+        "//harness",
+        "//harness:main",
+        "//workloads/memset",
+    ],
+)

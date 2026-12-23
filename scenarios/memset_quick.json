@@ -1,0 +1,42 @@
+{
+  "name": "memset-quick",
+  "workload": "Memset",
+  "impls": [
+    "StdMemset",
+    "ByteLoop"
+  ],
+  "params": {
+    "size": [
+      777,
+      4096
+    ],
+    "align": [
+      64,
+      128
+    ],
+    "padding": [
+      0,
+      64
+    ],
+    "value": [
+      0,
+      170
+    ]
+  },
+  "min_time": "0.1s",
+  "runs": 1,
+  "warmup_runs": 0,
+  "repetitions": 1,
+  "isolation": "batch",
+  "seed": 0,
+  "stats": {
+    "percentiles": [
+      5,
+      25,
+      50,
+      75,
+      95
+    ],
+    "trim": "none"
+  }
+}
