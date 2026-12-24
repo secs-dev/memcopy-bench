@@ -26,6 +26,11 @@ Install [Bazelisk](https://github.com/bazelbuild/bazelisk). It selects the
 Bazel version pinned in `.bazelversion`. Commands are run from the repository
 root. Optimized mode is enabled by default in `.bazelrc`.
 
+Other option is to use nix environment supplied by flake:
+```bash
+nix develop
+```
+
 ## C++ editor tooling
 
 Generate Bazel-aware compile commands for `clangd` and `clang-tidy` after
